@@ -24,13 +24,14 @@ import org.apache.iceberg.exceptions.ForbiddenException
 import org.apache.iceberg.spark.SparkCatalog
 import org.apache.spark.SPARK_VERSION
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.analysis.NoSuchTableException
+import org.apache.spark.sql.catalyst.analysis.{NoSuchNamespaceException, NoSuchTableException}
 import org.apache.spark.sql.connector.catalog.{CatalogPlugin, Identifier, Table}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.slf4j.LoggerFactory
 
 import scala.collection.JavaConverters._
 import scala.util.Try
+import scala.util.control.NonFatal
 
 import IcebergTimeTravel.{Main, Refs, Spec}
 import SnowflakeFallbackCatalog._
@@ -124,8 +125,8 @@ class SnowflakeFallbackCatalog extends SparkCatalog {
     try {
       super.loadTable(ident)
     } catch {
-      case ex: Throwable if inVersionedLoad.get() => throw ex
-      case ex: Throwable if isForbiddenException(ex) =>
+      case NonFatal(ex) if inVersionedLoad.get() => throw ex
+      case NonFatal(ex) if isForbiddenException(ex) =>
         metadataTableOfProtected(ident) match {
           // Snowflake has only the refs metadata table (GET_TABLE_VERSION_REFS)
           case Some(MetadataTableType.REFS) => fallbackToSnowflake(parentOf(ident), Refs, ex)
@@ -151,7 +152,7 @@ class SnowflakeFallbackCatalog extends SparkCatalog {
     try {
       load
     } catch {
-      case ex: Throwable if !outer && isForbiddenException(ex) =>
+      case NonFatal(ex) if !outer && isForbiddenException(ex) =>
         fallbackToSnowflake(ident, spec, ex)
     } finally {
       inVersionedLoad.set(outer)
@@ -159,13 +160,16 @@ class SnowflakeFallbackCatalog extends SparkCatalog {
   }
 
   private def fallbackToSnowflake(ident: Identifier, spec: Spec, original: Throwable): Table = {
-    log.info(s"403 Forbidden detected for ${ident}, attempting JDBC fallback")
+    // The fallback table is built lazily: a 403 that is not a policy (bad credentials) surfaces
+    // later as a Snowflake error, so keep the original 403 where it can be found
+    log.warn(s"403 Forbidden for ${ident} (${original.getMessage}); reading through Snowflake")
     try {
       createFallbackTable(ident, spec)
     } catch {
-      case fallbackEx: Throwable =>
+      case NonFatal(fallbackEx) =>
         // rethrow original exception if fallback also fails
         log.error(s"Failed to create the Snowflake fallback table for ${ident}", fallbackEx)
+        original.addSuppressed(fallbackEx)
         throw original
     }
   }
@@ -187,8 +191,8 @@ class SnowflakeFallbackCatalog extends SparkCatalog {
         super.loadTable(parentOf(ident))
         None
       } catch {
-        case ex: Throwable if isForbiddenException(ex) => Some(ex)
-        case _: Throwable => None
+        case NonFatal(ex) if isForbiddenException(ex) => Some(ex)
+        case NonFatal(_) => None
       }
     }
 
@@ -281,7 +285,7 @@ class SnowflakeFallbackCatalog extends SparkCatalog {
       super.tableExists(ident)
     } catch {
       case ex: Exception if isForbiddenException(ex) => true
-      case _: Exception => false
+      case _: NoSuchTableException | _: NoSuchNamespaceException => false
     }
   }
 }

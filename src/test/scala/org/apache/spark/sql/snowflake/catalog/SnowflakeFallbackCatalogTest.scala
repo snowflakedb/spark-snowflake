@@ -211,10 +211,16 @@ class SnowflakeFallbackCatalogTest extends AnyFunSuite {
     }
   }
 
-  test("tableExists should return false on exception") {
+  test("tableExists is false for a missing table, and does not hide other errors") {
     withSpark() { _ =>
       val catalog = newCatalog("test", "failing-tables" -> "schema.table")
-      assert(!catalog.tableExists(Identifier.of(Array("schema"), "table")))
+      assert(!catalog.tableExists(Identifier.of(Array("schema"), "missing")))
+      // A network, 401 or 500 error is not "no such table": CREATE TABLE IF NOT EXISTS would
+      // try to create a table that exists
+      val thrown = intercept[RuntimeException] {
+        catalog.tableExists(Identifier.of(Array("schema"), "table"))
+      }
+      assert(thrown.getMessage == "Some other error")
     }
   }
 
