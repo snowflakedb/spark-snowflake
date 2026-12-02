@@ -112,7 +112,8 @@ private[catalog] class SnowflakeFallbackTable(
       case Failure(e) =>
         // Unresolved, AT(TIMESTAMP) reads by Snowflake's commit time, a few seconds later
         log.warn(s"Cannot read the snapshot history of $table; reading TIMESTAMP AS OF with " +
-          s"AT(TIMESTAMP): ${e.getMessage}")
+          "AT(TIMESTAMP), which uses the time Snowflake committed a version: a time within a " +
+          s"few seconds after a commit may read the previous snapshot. ${e.getMessage}")
         TimestampMicros(micros)
     }
 
