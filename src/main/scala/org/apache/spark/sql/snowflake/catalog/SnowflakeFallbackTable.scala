@@ -16,6 +16,7 @@
 package org.apache.spark.sql.snowflake.catalog
 
 import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
 import java.util.{Locale, Set => JSet}
 
 import scala.collection.JavaConverters._
@@ -83,8 +84,18 @@ private[catalog] class SnowflakeFallbackTable(
 
   private def spark: SparkSession = SparkSession.active
 
-  // At most one refs query per loaded table, and only for VERSION AS OF '<name>'
-  private lazy val refs: Try[Map[String, String]] = Try(loadRefs(params, table))
+  // At most one successful refs query per loaded table, and only for VERSION AS OF '<name>'; a
+  // failed one is not kept, so a transient error doesn't last the table's lifetime
+  @volatile private var loadedRefs: Option[Map[String, String]] = None
+
+  private def refs: Try[Map[String, String]] = loadedRefs.map(Success(_)).getOrElse {
+    val result = Try(loadRefs(params, table))
+    result.foreach(r => loadedRefs = Some(r))
+    result
+  }
+
+  // The snapshot a TIMESTAMP AS OF time reads never changes: later snapshots are later in time
+  private val snapshotsAsOf = new ConcurrentHashMap[java.lang.Long, java.lang.Long]()
 
   /**
    * What a read with these options reads: a time travel option, else the table as loaded, with
@@ -102,9 +113,12 @@ private[catalog] class SnowflakeFallbackTable(
     }
 
   /** TIMESTAMP AS OF as the snapshot Iceberg reads (see IcebergTimeTravel.snapshotAsOfQuery). */
-  private def snapshotAsOf(micros: Long): Spec =
-    Try(loadSnapshotAsOf(params, table, micros)) match {
-      case Success(Some(id)) => Snapshot(id)
+  private def snapshotAsOf(micros: Long): Spec = Option(snapshotsAsOf.get(micros)) match {
+    case Some(id) => Snapshot(id)
+    case None => Try(loadSnapshotAsOf(params, table, micros)) match {
+      case Success(Some(id)) =>
+        snapshotsAsOf.put(micros, id)
+        Snapshot(id)
       case Success(None) =>
         // As Iceberg
         val time = Instant.ofEpochMilli(Math.floorDiv(micros, 1000L))
@@ -116,6 +130,7 @@ private[catalog] class SnowflakeFallbackTable(
           s"few seconds after a commit may read the previous snapshot. ${e.getMessage}")
         TimestampMicros(micros)
     }
+  }
 
   /**
    * The options of a read or write that the connector receives: its own options, except time
@@ -194,10 +209,11 @@ private[catalog] object SnowflakeFallbackTable {
 
   /**
    * Options a read or write can't set: the table read or written, and the connection: endpoint,
-   * transport, identity and its credentials, role, the database and schema a name resolves in, a
-   * registered connection, and SQL run before or after with the connection's role.
+   * transport, identity and its credentials, the cloud storage credentials, role, the database
+   * and schema a name resolves in, a registered connection, and SQL run before or after with
+   * the connection's role.
    */
-  private val ProtectedOptions = Set(
+  private[catalog] val ProtectedOptions = Set(
     PARAM_SF_DBTABLE, PARAM_SF_QUERY,
     PARAM_SF_URL, PARAM_SF_ACCOUNT, PARAM_SF_SSL, PARAM_USE_PROXY, PARAM_PROXY_PROTOCOL,
     PARAM_PROXY_HOST, PARAM_PROXY_PORT, PARAM_PROXY_USER, PARAM_PROXY_PASSWORD,
@@ -206,7 +222,9 @@ private[catalog] object SnowflakeFallbackTable {
     PARAM_OAUTH_TOKEN, PARAM_WORKLOAD_IDENTITY_PROVIDER, PARAM_OAUTH_CLIENT_ID,
     PARAM_OAUTH_CLIENT_SECRET, PARAM_OAUTH_TOKEN_REQUEST_URL, PARAM_OAUTH_SCOPE,
     PARAM_SF_ROLE, PARAM_SF_DATABASE, PARAM_SF_SCHEMA, PARAM_CONNECTION_ID,
-    PARAM_PREACTIONS, PARAM_POSTACTIONS)
+    PARAM_PREACTIONS, PARAM_POSTACTIONS,
+    PARAM_AWS_ACCESS_KEY, PARAM_AWS_SECRET_KEY, PARAM_TEMP_KEY_ID, PARAM_TEMP_KEY_SECRET,
+    PARAM_TEMP_SESSION_TOKEN, PARAM_TEMP_SAS_TOKEN)
 
   /**
    * An overwrite truncates the table and loads it again. The connector's default loads a new

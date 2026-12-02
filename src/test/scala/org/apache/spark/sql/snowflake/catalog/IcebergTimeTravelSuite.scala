@@ -281,6 +281,57 @@ class IcebergTimeTravelSuite extends AnyFunSuite with LocalSparkSuite {
     assert(u.asOfLookups == Seq(epochMillis * 1000L))
   }
 
+  test("a snapshot found for TIMESTAMP AS OF is looked up once per time") {
+    val t = new StubbedTable(Main, Map.empty, _ => Some(42L))
+    val at = Map("as-of-timestamp" -> epochMillis.toString)
+    for (_ <- 1 to 3) assert(t.table.readSpec(at) == Snapshot(42L))
+    assert(t.asOfLookups.size == 1)
+    t.table.readSpec(Map("as-of-timestamp" -> (epochMillis + 1).toString))
+    assert(t.asOfLookups.size == 2)
+  }
+
+  test("a failed refs lookup is retried by the next read") {
+    var failing = true
+    val t = new StubbedTable(Named("dev"), if (failing) throw new RuntimeException("busy") else
+      Map("dev" -> "BRANCH"))
+    assert(t.table.readSpec(Map.empty) == Tag("dev"))
+    failing = false
+    assert(t.table.readSpec(Map.empty) == Branch("dev"))
+    assert(t.table.readSpec(Map.empty) == Branch("dev"))
+    assert(t.lookups == 2)
+  }
+
+  // Tuning, staging, formatting and internal options: none carries a credential or an endpoint
+  private val readWriteOptions = Set(
+    "abort_detached_query", "bind_variable", "check_bucket_configuration", "column_mapping",
+    "column_mismatch_behavior", "columnmap", "continue_on_error", "expected_partition_count",
+    "extracopyoptions", "force", "force_skip_pre_post_action_check_for_session_sharing",
+    "internal_check_table_existence_in_current_schema_only",
+    "internal_check_table_existence_with_fully_qualified_name",
+    "internal_execute_query_in_sync_mode", "internal_quote_json_field_name",
+    "internal_skip_write_when_writing_empty_dataframe",
+    "internal_staging_table_name_remove_quotes_only", "internal_support_aws_stage_end_point",
+    "internal_use_aws_region_url", "internal_use_parse_json_for_write",
+    "jdbc_query_result_format", "keep_column_case", "max_retry_count", "parallelism",
+    "partition_size_in_mb", "purge", "s3_stage_vpce_dns_name", "s3maxfilesize", "sfcompress",
+    "sftimezone", "sfwarehouse", "snowflake_stage", "streaming_stage",
+    "string_timestamp_format", "support_share_connection", "tempdir", "time_output_format",
+    "timestamp_ltz_output_format", "timestamp_ntz_output_format", "timestamp_tz_output_format",
+    "treat_decimal_as_long", "trim_space", "truncate_columns", "truncate_table",
+    "upload_chunk_size_in_mb", "use_aws_multiple_parts_upload", "use_copy_unload",
+    "use_exponential_backoff", "use_json_in_structured_data", "use_parquet_in_write",
+    "usestagingtable")
+
+  test("every connector parameter is classified as protected or as a read and write option") {
+    // A new parameter (a connection or credential one, say) fails here until it is put in
+    // ProtectedOptions or, being harmless for a read or write, in `options`
+    val known = Parameters.getClass.getMethod("KNOWN_PARAMETERS").invoke(Parameters)
+      .asInstanceOf[scala.collection.mutable.HashSet[String]].toSet
+    val unclassified = known -- SnowflakeFallbackTable.ProtectedOptions -- readWriteOptions
+    assert(unclassified.isEmpty, s"Classify these parameters: ${unclassified.toSeq.sorted}")
+    assert((SnowflakeFallbackTable.ProtectedOptions -- known).isEmpty)
+  }
+
   test("TIMESTAMP AS OF before the first snapshot fails, as in Iceberg") {
     val t = new StubbedTable(TimestampMicros(epochMillis * 1000L), Map.empty, _ => None)
     val e = intercept[IllegalArgumentException](t.table.readSpec(Map.empty))

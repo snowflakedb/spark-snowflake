@@ -86,7 +86,8 @@ class SnowflakeFallbackCatalog extends SparkCatalog {
       .flatMap(icebergCatalogImpl(name, _)).map("catalog-impl" -> _)
       .orElse(Some(CatalogUtil.ICEBERG_CATALOG_TYPE -> CatalogUtil.ICEBERG_CATALOG_TYPE_REST)
         .filterNot(_ => options.containsKey(CatalogUtil.ICEBERG_CATALOG_TYPE)))
-    val icebergOptions = options.asScala
+    // The keys as given: CaseInsensitiveStringMap itself would lowercase them (a header name)
+    val icebergOptions = options.asCaseSensitiveMap().asScala
       .filterKeys(key => !SnowflakeOptions.contains(key.toLowerCase(Locale.ROOT)))
       .toMap ++
       catalogImplOrType +

@@ -179,6 +179,15 @@ class SnowflakeFallbackCatalogTest extends AnyFunSuite {
     }
   }
 
+  test("option keys reach Iceberg as given, so a header keeps its case") {
+    withSpark() { _ =>
+      val options = newCatalog("test", "header.X-Iceberg-Access-Delegation" -> "vended-credentials")
+        .icebergOptions.asCaseSensitiveMap()
+      assert(options.get("header.X-Iceberg-Access-Delegation") == "vended-credentials")
+      assert(options.get("header.User-Agent") != null)
+    }
+  }
+
   test("User-Agent header should be passed to the Iceberg catalog") {
     withSpark() { _ =>
       val catalog = newCatalog("test_catalog",
