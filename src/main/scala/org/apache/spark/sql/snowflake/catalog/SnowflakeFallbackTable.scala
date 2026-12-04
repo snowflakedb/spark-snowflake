@@ -126,11 +126,11 @@ private[catalog] class SnowflakeFallbackTable(
         val time = Instant.ofEpochMilli(Math.floorDiv(micros, 1000L))
         throw new IllegalArgumentException(s"Cannot find a snapshot older than $time")
       case Failure(e) =>
-        // Unresolved, AT(TIMESTAMP) reads by Snowflake's commit time, a few seconds later
-        log.warn(s"Cannot read the snapshot history of $table; reading TIMESTAMP AS OF with " +
-          "AT(TIMESTAMP), which uses the time Snowflake committed a version: a time within a " +
-          s"few seconds after a commit may read the previous snapshot. ${e.getMessage}")
-        TimestampMicros(micros)
+        // Not AT(TIMESTAMP): it reads by Snowflake's commit time, a few seconds later, so a time
+        // just after a commit would quietly read the previous snapshot
+        throw new UnsupportedOperationException(
+          s"Cannot read TIMESTAMP AS OF of $table: reading the snapshot history " +
+            "(ICEBERG_TABLE_HISTORY) failed", e)
     }
   }
 

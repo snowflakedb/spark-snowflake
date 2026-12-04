@@ -352,11 +352,12 @@ class IcebergTimeTravelSuite extends AnyFunSuite with LocalSparkSuite {
     assert(e.getMessage == "Cannot find a snapshot older than 2025-12-01T00:00:00Z")
   }
 
-  test("a failed history lookup reads TIMESTAMP AS OF with AT(TIMESTAMP)") {
-    val micros = epochMillis * 1000L
-    val t = new StubbedTable(TimestampMicros(micros), Map.empty,
-      _ => throw new RuntimeException("Unknown function ICEBERG_TABLE_HISTORY"))
-    assert(t.table.readSpec(Map.empty) == TimestampMicros(micros))
+  test("a failed history lookup fails TIMESTAMP AS OF") {
+    val cause = new RuntimeException("Unknown function ICEBERG_TABLE_HISTORY")
+    val t = new StubbedTable(TimestampMicros(epochMillis * 1000L), Map.empty, _ => throw cause)
+    val e = intercept[UnsupportedOperationException](t.table.readSpec(Map.empty))
+    assert(e.getMessage.contains("ICEBERG_TABLE_HISTORY"))
+    assert(e.getCause eq cause)
   }
 
   test("the TIMESTAMP AS OF lookup reads the snapshot log in milliseconds") {
