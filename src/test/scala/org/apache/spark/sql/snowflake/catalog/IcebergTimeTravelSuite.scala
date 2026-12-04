@@ -290,6 +290,20 @@ class IcebergTimeTravelSuite extends AnyFunSuite with LocalSparkSuite {
     assert(t.asOfLookups.size == 2)
   }
 
+  test("TIMESTAMP AS OF at or after now is looked up again, as a new commit can change it") {
+    val t = new StubbedTable(Main, Map.empty, _ => Some(42L))
+    val future = Map("as-of-timestamp" -> (System.currentTimeMillis() + 3600000L).toString)
+    for (_ <- 1 to 2) assert(t.table.readSpec(future) == Snapshot(42L))
+    assert(t.asOfLookups.size == 2)
+  }
+
+  test("a write rejected by a catalog-linked database fails with the reason") {
+    val stageError = new java.sql.SQLException(
+      "SQL Compilation Error: This operation is not supported in a catalog-linked database.")
+    assert(SnowflakeFallbackTable.isCatalogLinkedError(new RuntimeException("wrap", stageError)))
+    assert(!SnowflakeFallbackTable.isCatalogLinkedError(new RuntimeException("other")))
+  }
+
   test("a failed refs lookup is retried by the next read") {
     var failing = true
     val t = new StubbedTable(Named("dev"), if (failing) throw new RuntimeException("busy") else

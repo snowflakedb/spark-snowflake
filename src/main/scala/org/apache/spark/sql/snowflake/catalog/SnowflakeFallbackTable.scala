@@ -21,6 +21,7 @@ import java.util.{Locale, Set => JSet}
 
 import scala.collection.JavaConverters._
 import scala.util.{Failure, Success, Try}
+import scala.util.control.NonFatal
 
 import net.snowflake.spark.snowflake.{DefaultSource, Parameters, Utils}
 import net.snowflake.spark.snowflake.Parameters.{log => _, _}
@@ -94,7 +95,8 @@ private[catalog] class SnowflakeFallbackTable(
     result
   }
 
-  // The snapshot a TIMESTAMP AS OF time reads never changes: later snapshots are later in time
+  // The snapshot a past TIMESTAMP AS OF time reads doesn't change, as later snapshots are later in
+  // time; a time at or after now is not kept, since a commit before it would change the answer
   private val snapshotsAsOf = new ConcurrentHashMap[java.lang.Long, java.lang.Long]()
 
   /**
@@ -117,7 +119,7 @@ private[catalog] class SnowflakeFallbackTable(
     case Some(id) => Snapshot(id)
     case None => Try(loadSnapshotAsOf(params, table, micros)) match {
       case Success(Some(id)) =>
-        snapshotsAsOf.put(micros, id)
+        if (micros < now()) snapshotsAsOf.put(micros, id)
         Snapshot(id)
       case Success(None) =>
         // As Iceberg
@@ -192,7 +194,15 @@ private[catalog] class SnowflakeFallbackTable(
             IcebergTimeTravel.checkWrite(
               spec, IcebergTimeTravel.wapBranch(conf), IcebergTimeTravel.wapId(conf))
             val writeOptions = info.options().asCaseSensitiveMap().asScala.toMap
-            relation(writeParams(writeOptions)).insert(data, truncating || overwrite)
+            try {
+              relation(writeParams(writeOptions)).insert(data, truncating || overwrite)
+            } catch {
+              case NonFatal(e) if isCatalogLinkedError(e) =>
+                throw new UnsupportedOperationException(
+                  s"Cannot write to $table: writes to a policy-protected table in a " +
+                    "catalog-linked database are not supported, because the connector cannot " +
+                    "create its temporary stage in a catalog-linked database", e)
+            }
           }
         }
       }
@@ -233,6 +243,14 @@ private[catalog] object SnowflakeFallbackTable {
    */
   private val InPlaceOverwrite =
     Map(PARAM_USE_STAGING_TABLE -> "off", PARAM_TRUNCATE_TABLE -> "on")
+
+  /** The current time in microseconds, as TIMESTAMP AS OF times are. */
+  private[catalog] def now(): Long = Math.multiplyExact(System.currentTimeMillis(), 1000L)
+
+  /** Snowflake rejected a statement because the table is in a catalog-linked database. */
+  private[catalog] def isCatalogLinkedError(e: Throwable): Boolean =
+    Iterator.iterate(e)(_.getCause).takeWhile(_ != null).exists(c =>
+      Option(c.getMessage).exists(_.contains("not supported in a catalog-linked database")))
 
   /** The table's refs from GET_TABLE_VERSION_REFS, as name -> type (BRANCH or TAG). */
   def queryRefs(params: Map[String, String], table: SnowflakeTableName): Map[String, String] = {
