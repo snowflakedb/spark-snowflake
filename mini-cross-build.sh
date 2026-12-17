@@ -5,6 +5,7 @@ spark_versions=(
   3.5.0
   4.0.0
   4.1.0
+  4.2.0
 )
 
 # sbt doesn't read the JAVA_HOME env variable.

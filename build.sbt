@@ -52,6 +52,14 @@ def versionedSourceDirs(base: File, sparkVer: String): Seq[File] = {
   }
 }
 
+// SnowflakeFallbackCatalog extends Iceberg's SparkCatalog, and Iceberg publishes no Spark 4.2
+// runtime before 1.13.0, so Spark 4.2 builds leave out the catalog package and Iceberg.
+def hasIcebergCatalog(sparkVer: String): Boolean = sparkVer < "4.2.0"
+
+def withoutUnsupportedCatalog(sources: Seq[File], sparkVer: String): Seq[File] =
+  if (hasIcebergCatalog(sparkVer)) sources
+  else sources.filterNot(_.getPath.contains("/org/apache/spark/sql/snowflake/catalog/"))
+
 def specialJvmOptions(sparkVer: String): Seq[String] = {
   if (sparkVer >= "4.0.0") {
     Seq(
@@ -97,11 +105,12 @@ lazy val root = project.withId("spark-snowflake").in(file("."))
       Seq(file)
     }.taskValue,
 
-    // Note: String comparison works for our version set (3.5, 4.0, 4.1) but
+    // Note: String comparison works for our version set (3.5, 4.0, 4.1, 4.2) but
     // would break for e.g. "3.5.10" vs "3.5.9". Keep versions to X.Y.Z format.
     scalaVersion := {
       sys.props.getOrElse("scalaVersion",
-        if (sparkVersion.value >= "4.1.0") "2.13.17"
+        if (sparkVersion.value >= "4.2.0") "2.13.18"
+        else if (sparkVersion.value >= "4.1.0") "2.13.17"
         else if (sparkVersion.value >= "4.0.0") "2.13.16"
         else "2.12.18"
       )
@@ -116,11 +125,11 @@ lazy val root = project.withId("spark-snowflake").in(file("."))
     },
 
     // sbt-scoverage 2.3.0 resolves scalac-scoverage-plugin_<SCALA>:2.3.0, which is
-    // not published for Scala 2.13.17 (404 on Maven Central — only 2.5.2+ exists).
+    // not published for Scala 2.13.17+ (404 on Maven Central — only 2.5.2+ exists).
     // Override per-Scala so the compiler plugin matches an actually-published version.
     coverageScalacPluginVersion := (scalaVersion.value match {
-      case "2.13.17" => "2.5.2"
-      case _         => "2.3.0"
+      case "2.13.17" | "2.13.18" => "2.5.2"
+      case _                     => "2.3.0"
     }),
 
     javacOptions ++= {
@@ -134,7 +143,7 @@ lazy val root = project.withId("spark-snowflake").in(file("."))
     // Version-specific source directories:
     //   common (src/main/scala) is always included
     //   Spark 3.5 builds add src/main/3.5/
-    //   Spark 4.x builds add src/main/4.x/ + src/main/4.0/ or src/main/4.1/
+    //   Spark 4.x builds add src/main/4.x/ + src/main/4.0/, src/main/4.1/ or src/main/4.2/
     Compile / unmanagedSourceDirectories :=
       versionedSourceDirs((Compile / sourceDirectory).value, sparkVersion.value),
 
@@ -144,6 +153,12 @@ lazy val root = project.withId("spark-snowflake").in(file("."))
 
     ItTest / unmanagedSourceDirectories :=
       versionedSourceDirs((ItTest / sourceDirectory).value, sparkVersion.value),
+
+    Compile / unmanagedSources :=
+      withoutUnsupportedCatalog((Compile / unmanagedSources).value, sparkVersion.value),
+
+    Test / unmanagedSources :=
+      withoutUnsupportedCatalog((Test / unmanagedSources).value, sparkVersion.value),
 
     licenses += "Apache-2.0" -> url("http://opensource.org/licenses/Apache-2.0"),
     credentials += Credentials(Path.userHome / ".ivy2" / ".credentials"),
@@ -183,11 +198,14 @@ lazy val root = project.withId("spark-snowflake").in(file("."))
           classifier "test-sources",
         "org.apache.spark" %% "spark-catalyst" % sv % "provided, test"
           classifier "test-sources",
-        "org.apache.parquet" % "parquet-avro" % parquetAvroVersion,
+        "org.apache.parquet" % "parquet-avro" % parquetAvroVersion
+      ) ++ (
         // SnowflakeFallbackCatalog extends Iceberg's SparkCatalog
         // Iceberg 1.7+ needs Java 11+ (1.11 needs 17); Spark 3.5 still builds/tests on Java 8
-        "org.apache.iceberg" %% s"iceberg-spark-runtime-${sparkMajorMinor(sv)}" %
-          (if (sv >= "4.0.0") "1.11.0" else "1.6.1") % "provided, test"
+        if (hasIcebergCatalog(sv)) Seq(
+          "org.apache.iceberg" %% s"iceberg-spark-runtime-${sparkMajorMinor(sv)}" %
+            (if (sv >= "4.0.0") "1.11.0" else "1.6.1") % "provided, test"
+        ) else Seq.empty
       ) ++ (
         if (sv >= "4.0.0") Seq(
           "org.apache.spark" %% "spark-sql-api" % sv % "provided, test"

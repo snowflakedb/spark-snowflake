@@ -5,7 +5,7 @@
 [![codecov](https://codecov.io/gh/snowflakedb/spark-snowflake/branch/master/graph/badge.svg)](https://codecov.io/gh/snowflakedb/spark-snowflake)
 [![License](http://img.shields.io/:license-Apache%202-brightgreen.svg)](http://www.apache.org/licenses/LICENSE-2.0.txt)
 
-The main version of `spark-snowflake` works with Spark 3.5 and 4.0.
+The main version of `spark-snowflake` works with Spark 3.5, 4.0, 4.1 and 4.2.
 
 For earlier versions of Spark (e.g. 2.4, 2.3 and 2.2), please use tag `vx.x.x-spark_[version]`.
 
