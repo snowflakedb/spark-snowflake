@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-22.04
     strategy:
      matrix:
-       spark_version: [ '3.5.8', '4.0.0', '4.1.0' ]
+       spark_version: [ '3.5.8', '4.0.0', '4.1.0', '4.2.0' ]
        use_copy_unload: [ 'true', 'false' ]
        cloud_provider: [ 'aws', 'azure' ]
        run_query_in_async: [ 'true', 'false' ]
@@ -27,11 +27,18 @@ jobs:
          - spark_version: '4.1.0'
            scala_version: '2.13.17'
            java_version: '17'
+         - spark_version: '4.2.0'
+           scala_version: '2.13.18'
+           java_version: '17'
        exclude:
-         # Spark 4.1 keeps exclusions until 4.0 is validated in CI
+         # Spark 4.1 and 4.2 keep exclusions until 4.0 is validated in CI
          - spark_version: '4.1.0'
            use_copy_unload: 'true'
          - spark_version: '4.1.0'
+           run_query_in_async: 'true'
+         - spark_version: '4.2.0'
+           use_copy_unload: 'true'
+         - spark_version: '4.2.0'
            run_query_in_async: 'true'
 
     steps:

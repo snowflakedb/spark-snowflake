@@ -76,7 +76,7 @@ which sbt
 sbt version
 
 # Spark versions to cross-build
-SPARK_VERSIONS="3.5.0 4.0.0 4.1.0"
+SPARK_VERSIONS="3.5.0 4.0.0 4.1.0 4.2.0"
 
 echo publishing from tag $GITHUB_TAG_1...
 git checkout tags/$GITHUB_TAG_1

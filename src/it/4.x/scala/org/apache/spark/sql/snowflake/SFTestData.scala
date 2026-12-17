@@ -1,6 +1,5 @@
 package org.apache.spark.sql.snowflake
 
-import org.apache.spark.sql.classic.DataFrame
 import org.apache.spark.sql.test.SQLTestData
 import org.apache.spark.sql.test.SQLTestData._
 
@@ -12,13 +11,15 @@ trait SFTestData extends SQLTestData {
 
   import org.apache.spark.sql.test.SQLTestData.CourseSales
 
-  override protected lazy val testData: DataFrame = {
+  // The overrides take createDataFrame's type: SQLTestData declares these members as
+  // classic.DataFrame through Spark 4.1 and as DataFrame from Spark 4.2.
+  override protected lazy val testData = {
     val df = spark.createDataFrame((1 to 100).map(i => TestData(i, i.toString)))
     df.createOrReplaceTempView("testData")
     df
   }
 
-  override protected lazy val testData2: DataFrame = {
+  override protected lazy val testData2 = {
     val df = spark.createDataFrame(
       TestData2(1, 1) ::
         TestData2(1, 2) ::
@@ -30,7 +31,7 @@ trait SFTestData extends SQLTestData {
     df
   }
 
-  override protected lazy val testData3: DataFrame = {
+  override protected lazy val testData3 = {
     val df = spark.createDataFrame(
       TestData3(1, None) ::
         TestData3(2, Some(2)) :: Nil)
@@ -38,7 +39,7 @@ trait SFTestData extends SQLTestData {
     df
   }
 
-  override protected lazy val decimalData: DataFrame = {
+  override protected lazy val decimalData = {
     val df = spark.createDataFrame(
       DecimalData(1, 1) ::
         DecimalData(1, 2) ::
@@ -50,7 +51,7 @@ trait SFTestData extends SQLTestData {
     df
   }
 
-  override protected lazy val courseSales: DataFrame = {
+  override protected lazy val courseSales = {
     val df = spark
       .createDataFrame(
         CourseSales("dotNET", 2012, 10000) ::
@@ -62,7 +63,7 @@ trait SFTestData extends SQLTestData {
     df
   }
 
-  override protected lazy val lowerCaseData: DataFrame = {
+  override protected lazy val lowerCaseData = {
     val df = spark
       .createDataFrame(
         LowerCaseData(1, "a") ::
@@ -73,7 +74,7 @@ trait SFTestData extends SQLTestData {
     df
   }
 
-  override protected lazy val upperCaseData: DataFrame = {
+  override protected lazy val upperCaseData = {
     val df = spark
       .createDataFrame(
         UpperCaseData(1, "A") ::
@@ -86,7 +87,7 @@ trait SFTestData extends SQLTestData {
     df
   }
 
-  override protected lazy val nullInts: DataFrame = {
+  override protected lazy val nullInts = {
     val df = spark
       .createDataFrame(
         NullInts(1) ::
@@ -97,7 +98,7 @@ trait SFTestData extends SQLTestData {
     df
   }
 
-  override protected lazy val allNulls: DataFrame = {
+  override protected lazy val allNulls = {
     val df = spark
       .createDataFrame(
         NullInts(null) ::
@@ -108,7 +109,7 @@ trait SFTestData extends SQLTestData {
     df
   }
 
-  override protected lazy val nullStrings: DataFrame = {
+  override protected lazy val nullStrings = {
     val df = spark
       .createDataFrame(
         NullStrings(1, "abc") ::
@@ -118,7 +119,7 @@ trait SFTestData extends SQLTestData {
     df
   }
 
-  override protected lazy val lowerCaseDataWithDuplicates: DataFrame = {
+  override protected lazy val lowerCaseDataWithDuplicates = {
     val df = spark
       .createDataFrame(
         LowerCaseData(1, "a") ::
