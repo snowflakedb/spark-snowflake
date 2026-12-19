@@ -218,57 +218,74 @@ private[io] object StageWriter {
       val startTime = System.currentTimeMillis()
       val fileUploadResults = storage.upload(rdd, format, schema, None)
 
-      val startCopyInto = System.currentTimeMillis()
-      if (fileUploadResults.nonEmpty) {
-        val firstFileName = fileUploadResults.head.fileName
-        writeToTable(
-          sqlContext,
-          conn,
-          schema,
-          saveMode,
-          params,
-          firstFileName.substring(0, firstFileName.indexOf("/")),
-          stage,
-          format,
-          fileUploadResults
-        )
-      } else if (params.skipWriteWhenWritingEmptyDataFrame) {
-        log.info(
-          s"""${SnowflakeResultSetRDD.MASTER_LOG_PREFIX}:
-             | Skip to execute COPY INTO TABLE command because
-             | no file is uploaded.
-             |""".stripMargin.filter(_ >= ' '))
-      } else {
-        log.info(
-          s"""${SnowflakeResultSetRDD.MASTER_LOG_PREFIX}:
-             | use dummy prefix to handle the special case that no file is uploaded.
-             |""".stripMargin.filter(_ >= ' '))
-        writeToTable(
-          sqlContext,
-          conn,
-          schema,
-          saveMode,
-          params,
-          s"dummy_not_exist_prefix_${Math.abs(Random.nextLong()).toString}",
-          stage,
-          format,
-          fileUploadResults // empty file
-        )
-      }
-      val endTime = System.currentTimeMillis()
-
-      log.info(
-        s"""${SnowflakeResultSetRDD.MASTER_LOG_PREFIX}:
-           | Total job time is ${Utils.getTimeString(endTime - startTime)}
-           | including read & upload time:
-           | ${Utils.getTimeString(startCopyInto - startTime)}
-           | and COPY time: ${Utils.getTimeString(endTime - startCopyInto)}.
-           |""".stripMargin.filter(_ >= ' '))
+      loadUploadedFiles(sqlContext, conn, schema, saveMode, params, stage, format,
+        fileUploadResults, startTime)
     } finally {
       SnowflakeTelemetry.send(conn.getTelemetry)
       conn.close()
     }
 
+  }
+
+  /**
+   * Loads files already uploaded to the temp stage into the target table. The stage is
+   * temporary, so conn must be the connection that created it.
+   */
+  def loadUploadedFiles(sqlContext: SQLContext,
+                        conn: ServerConnection,
+                        schema: StructType,
+                        saveMode: SaveMode,
+                        params: MergedParameters,
+                        stage: String,
+                        format: SupportedFormat,
+                        fileUploadResults: List[FileUploadResult],
+                        startTime: Long): Unit = {
+    val startCopyInto = System.currentTimeMillis()
+    if (fileUploadResults.nonEmpty) {
+      val firstFileName = fileUploadResults.head.fileName
+      writeToTable(
+        sqlContext,
+        conn,
+        schema,
+        saveMode,
+        params,
+        firstFileName.substring(0, firstFileName.indexOf("/")),
+        stage,
+        format,
+        fileUploadResults
+      )
+    } else if (params.skipWriteWhenWritingEmptyDataFrame) {
+      log.info(
+        s"""${SnowflakeResultSetRDD.MASTER_LOG_PREFIX}:
+           | Skip to execute COPY INTO TABLE command because
+           | no file is uploaded.
+           |""".stripMargin.filter(_ >= ' '))
+    } else {
+      log.info(
+        s"""${SnowflakeResultSetRDD.MASTER_LOG_PREFIX}:
+           | use dummy prefix to handle the special case that no file is uploaded.
+           |""".stripMargin.filter(_ >= ' '))
+      writeToTable(
+        sqlContext,
+        conn,
+        schema,
+        saveMode,
+        params,
+        s"dummy_not_exist_prefix_${Math.abs(Random.nextLong()).toString}",
+        stage,
+        format,
+        fileUploadResults // empty file
+      )
+    }
+    val endTime = System.currentTimeMillis()
+
+    log.info(
+      s"""${SnowflakeResultSetRDD.MASTER_LOG_PREFIX}:
+         | Total job time is ${Utils.getTimeString(endTime - startTime)}
+         | including read & upload time:
+         | ${Utils.getTimeString(startCopyInto - startTime)}
+         | and COPY time: ${Utils.getTimeString(endTime - startCopyInto)}.
+         |""".stripMargin.filter(_ >= ' '))
   }
 
   /**

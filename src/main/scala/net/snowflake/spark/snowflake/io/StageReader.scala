@@ -22,6 +22,16 @@ private[snowflake] object StageReader {
                     params: MergedParameters,
                     statement: SnowflakeSQLStatement,
                     format: SupportedFormat): RDD[String] = {
+    val source = unloadToStage(sqlContext, params, statement, format)
+    new SnowflakeRDD(sqlContext.sparkContext, source.fileNames, format,
+      source.downloadFile, source.expectedPartitionCount)
+  }
+
+  /** Runs COPY INTO a temp stage location and returns the unloaded files. */
+  def unloadToStage(sqlContext: SQLContext,
+                    params: MergedParameters,
+                    statement: SnowflakeSQLStatement,
+                    format: SupportedFormat): StageDownloadSource = {
     val conn = DefaultJDBCWrapper.getConnector(params)
     val (storage, stage) =
       CloudStorageOperations.createStorageClient(
@@ -114,14 +124,13 @@ private[snowflake] object StageReader {
 
     SnowflakeTelemetry.send(conn.getTelemetry)
 
-    val resultRDD = storage.download(
-      sqlContext.sparkContext, format, compress, prefix)
+    val source = storage.downloadSource(format, compress, prefix)
 
     // The connection can't be closed before download because the spark driver
     // needs the connection to acquire the credential for distributed download.
     conn.close()
 
-    resultRDD
+    source
   }
 
   private def buildUnloadStatement(

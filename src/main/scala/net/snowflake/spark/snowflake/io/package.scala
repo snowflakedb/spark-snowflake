@@ -49,4 +49,19 @@ package object io {
                format: SupportedFormat = SupportedFormat.CSV): Unit =
     StageWriter.writeToStage(sqlContext, rdd, schema, saveMode, params, format)
 
+  /**
+    * Load files that tasks uploaded to the temp stage into the target table
+    */
+  def loadUploadedFiles(sqlContext: SQLContext,
+                        conn: ServerConnection,
+                        schema: StructType,
+                        saveMode: SaveMode,
+                        params: MergedParameters,
+                        stage: String,
+                        format: SupportedFormat,
+                        fileUploadResults: List[FileUploadResult],
+                        startTime: Long): Unit =
+    StageWriter.loadUploadedFiles(sqlContext, conn, schema, saveMode, params, stage, format,
+      fileUploadResults, startTime)
+
 }
