@@ -23,14 +23,13 @@ import scala.collection.JavaConverters._
 import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
 
-import net.snowflake.spark.snowflake.{DefaultSource, Parameters, Utils}
+import net.snowflake.spark.snowflake.{Parameters, Utils}
 import net.snowflake.spark.snowflake.Parameters.{log => _, _}
-import org.apache.spark.rdd.RDD
-import org.apache.spark.sql.{DataFrame, Row, SQLContext, SparkSession}
+import net.snowflake.spark.snowflake.v2.SnowflakeV2
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.connector.catalog.{SupportsRead, SupportsWrite, Table, TableCapability}
-import org.apache.spark.sql.connector.read.{ScanBuilder, SupportsPushDownFilters, SupportsPushDownRequiredColumns, V1Scan}
-import org.apache.spark.sql.connector.write.{LogicalWriteInfo, SupportsTruncate, V1Write, WriteBuilder}
-import org.apache.spark.sql.sources.{BaseRelation, Filter, InsertableRelation, PrunedFilteredScan, TableScan}
+import org.apache.spark.sql.connector.read.ScanBuilder
+import org.apache.spark.sql.connector.write.{BatchWrite, DataWriterFactory, LogicalWriteInfo, PhysicalWriteInfo, SupportsTruncate, Write, WriteBuilder, WriterCommitMessage}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.slf4j.LoggerFactory
@@ -62,8 +61,8 @@ private[catalog] final case class SnowflakeTableName(parts: Seq[String]) {
  * for it, so Snowflake applies the table's policies. Reads honor Iceberg's time travel read
  * options; writes go to main only.
  *
- * Each read builds its Snowflake relation from its own options: as a V2 table it is not in
- * Spark's V1 relation cache, which would ignore them.
+ * Reads and writes use the connector's DSv2 scan and batch write (SnowflakeV2), each with the
+ * connector parameters of its own options.
  *
  * @param params   Snowflake connection parameters, without dbtable or query
  * @param table    the table in Snowflake
@@ -156,65 +155,78 @@ private[catalog] class SnowflakeFallbackTable(
   private def relationParams(options: Map[String, String], at: Spec): Map[String, String] =
     params ++ connectorOptions(options) ++ at.readParameters(table)
 
-  private def relation(parameters: Map[String, String]): SnowflakeRelation =
-    new DefaultSource().createRelation(spark.sqlContext, parameters) match {
-      case r: SnowflakeRelation => r
-      case other =>
-        throw new IllegalStateException(s"Unexpected Snowflake relation ${other.getClass.getName}")
-    }
-
-  private lazy val tableSchema: StructType =
-    relation(relationParams(Map.empty, readSpec(Map.empty))).schema
+  private lazy val tableSchema: StructType = SnowflakeV2.schema(
+    SnowflakeV2.parameters(spark, relationParams(Map.empty, readSpec(Map.empty))))
 
   override def name(): String = tableName
   override def schema(): StructType = tableSchema
   override def capabilities(): JSet[TableCapability] = Set(
-    TableCapability.BATCH_READ, TableCapability.V1_BATCH_WRITE, TableCapability.TRUNCATE).asJava
+    TableCapability.BATCH_READ, TableCapability.BATCH_WRITE, TableCapability.TRUNCATE).asJava
 
   /** Connector parameters of a read with these options. */
   private[catalog] def scanParameters(options: Map[String, String]): Map[String, String] =
     relationParams(options, readSpec(options))
 
   override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
-    new SnowflakeScanBuilder(relation(scanParameters(options.asCaseSensitiveMap().asScala.toMap)))
+    SnowflakeV2.scanBuilder(tableName,
+      SnowflakeV2.parameters(spark, scanParameters(options.asCaseSensitiveMap().asScala.toMap)),
+      schema())
 
   /** Connector parameters of a write with these options: to main, overwriting in place. */
   private[catalog] def writeParams(options: Map[String, String]): Map[String, String] =
     relationParams(options, Main) ++ InPlaceOverwrite
 
-  override def newWriteBuilder(info: LogicalWriteInfo): WriteBuilder =
-    new WriteBuilder with SupportsTruncate {
-      private var truncating = false
-      override def truncate(): WriteBuilder = { truncating = true; this }
-      override def build(): V1Write = new V1Write {
-        override def toInsertableRelation: InsertableRelation = new InsertableRelation {
-          // Spark's V1 fallback always passes overwrite = false; truncate() marks INSERT OVERWRITE
-          override def insert(data: DataFrame, overwrite: Boolean): Unit = {
-            val conf = spark.conf
-            IcebergTimeTravel.checkWrite(
-              spec, IcebergTimeTravel.wapBranch(conf), IcebergTimeTravel.wapId(conf))
-            val writeOptions = info.options().asCaseSensitiveMap().asScala.toMap
-            try {
-              relation(writeParams(writeOptions)).insert(data, truncating || overwrite)
-            } catch {
-              case NonFatal(e) if isCatalogLinkedError(e) =>
-                throw new UnsupportedOperationException(
-                  s"Cannot write to $table: writes to a policy-protected table in a " +
-                    "catalog-linked database are not supported, because the connector cannot " +
-                    "create its temporary stage in a catalog-linked database", e)
-            }
-          }
-        }
+  /** Fails a write that Snowflake can't do before it starts: see IcebergTimeTravel.checkWrite. */
+  override def newWriteBuilder(info: LogicalWriteInfo): WriteBuilder = {
+    val conf = spark.conf
+    IcebergTimeTravel.checkWrite(
+      spec, IcebergTimeTravel.wapBranch(conf), IcebergTimeTravel.wapId(conf))
+    val params = SnowflakeV2.parameters(
+      spark, writeParams(info.options().asCaseSensitiveMap().asScala.toMap))
+    new FallbackWriteBuilder(SnowflakeV2.writeBuilder(tableName, params, info.schema()))
+  }
+
+  /** A write of this table, with the error of a write to a catalog-linked database explained. */
+  private class FallbackWriteBuilder(builder: WriteBuilder)
+    extends WriteBuilder with SupportsTruncate {
+
+    override def truncate(): WriteBuilder = {
+      builder.asInstanceOf[SupportsTruncate].truncate()
+      this
+    }
+
+    override def build(): Write = {
+      val write = builder.build()
+      new Write {
+        override def description(): String = write.description()
+        override def toBatch: BatchWrite = new FallbackBatchWrite(write.toBatch)
       }
+    }
+  }
+
+  private class FallbackBatchWrite(batch: BatchWrite) extends BatchWrite {
+    override def createBatchWriterFactory(info: PhysicalWriteInfo): DataWriterFactory =
+      explainCatalogLinked(batch.createBatchWriterFactory(info))
+    override def commit(messages: Array[WriterCommitMessage]): Unit =
+      explainCatalogLinked(batch.commit(messages))
+    override def abort(messages: Array[WriterCommitMessage]): Unit = batch.abort(messages)
+  }
+
+  private def explainCatalogLinked[T](write: => T): T =
+    try {
+      write
+    } catch {
+      case NonFatal(e) if isCatalogLinkedError(e) =>
+        throw new UnsupportedOperationException(
+          s"Cannot write to $table: writes to a policy-protected table in a " +
+            "catalog-linked database are not supported, because the connector cannot " +
+            "create its temporary stage in a catalog-linked database", e)
     }
 
   override def toString: String = s"SnowflakeFallbackTable($tableName, $table, $spec)"
 }
 
 private[catalog] object SnowflakeFallbackTable {
-  private[catalog] type SnowflakeRelation =
-    BaseRelation with PrunedFilteredScan with InsertableRelation
-
   private val log = LoggerFactory.getLogger(classOf[SnowflakeFallbackTable])
 
   /**
@@ -264,39 +276,5 @@ private[catalog] object SnowflakeFallbackTable {
       params: Map[String, String], table: SnowflakeTableName, micros: Long): Option[Long] = {
     val rows = Utils.runQuery(params, IcebergTimeTravel.snapshotAsOfQuery(table, micros))
     if (rows.next()) Some(rows.getLong(1)) else None
-  }
-
-  /** A V1 scan of the Snowflake relation: filters and columns are pushed into its query. */
-  private[catalog] class SnowflakeScanBuilder(relation: SnowflakeRelation)
-    extends ScanBuilder with SupportsPushDownFilters with SupportsPushDownRequiredColumns {
-
-    private var required: StructType = relation.schema
-    private var pushed: Array[Filter] = Array.empty
-
-    // As for the V1 relation: Spark evaluates again only the filters Snowflake doesn't handle
-    override def pushFilters(filters: Array[Filter]): Array[Filter] = {
-      pushed = filters
-      relation.unhandledFilters(filters)
-    }
-
-    override def pushedFilters(): Array[Filter] = pushed
-
-    override def pruneColumns(requiredSchema: StructType): Unit = required = requiredSchema
-
-    override def build(): V1Scan = {
-      val columns = required
-      val filters = pushed
-      new V1Scan {
-        override def readSchema(): StructType = columns
-        override def toV1TableScan[T <: BaseRelation with TableScan](context: SQLContext): T =
-          new BaseRelation with TableScan {
-            override def sqlContext: SQLContext = context
-            override def schema: StructType = columns
-            override def needConversion: Boolean = relation.needConversion
-            override def buildScan(): RDD[Row] = relation.buildScan(columns.fieldNames, filters)
-          }.asInstanceOf[T]
-        override def description(): String = s"Snowflake $relation"
-      }
-    }
   }
 }

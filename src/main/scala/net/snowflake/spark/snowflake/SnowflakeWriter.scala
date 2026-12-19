@@ -53,10 +53,22 @@ private[snowflake] class SnowflakeWriter(jdbcWrapper: JDBCWrapper) {
            data: DataFrame,
            saveMode: SaveMode,
            params: MergedParameters): Unit = {
+    val format = prepareWrite(data.schema, params)
+
+    val output: DataFrame = removeUselessColumns(data, params)
+    val (strRDD, schema) = dataFrameToRDD(sqlContext, output, params, format)
+    io.writeRDD(sqlContext, params, strRDD, schema, saveMode, format)
+  }
+
+  /**
+   * Chooses the upload format and resolves column mapping against the target table.
+   * Shared by the DSv1 and DSv2 write paths.
+   */
+  def prepareWrite(dataSchema: StructType, params: MergedParameters): SupportedFormat = {
     val format: SupportedFormat = {
       if (params.useParquetInWrite()) {
         SupportedFormat.PARQUET
-      } else if (Utils.containVariant(data.schema)){
+      } else if (Utils.containVariant(dataSchema)){
         if (params.useJsonInWrite()) SupportedFormat.JSON else SupportedFormat.PARQUET
       }
       else {
@@ -72,7 +84,7 @@ private[snowflake] class SnowflakeWriter(jdbcWrapper: JDBCWrapper) {
             jdbcWrapper.resolveTable(conn, params.table.get.name, params)
           )
         )
-        params.setColumnMap(Option(data.schema), toSchema)
+        params.setColumnMap(Option(dataSchema), toSchema)
       } finally conn.close()
     } else if (params.columnMap.isDefined && format == SupportedFormat.PARQUET){
       val conn = jdbcWrapper.getConnector(params)
@@ -104,10 +116,7 @@ private[snowflake] class SnowflakeWriter(jdbcWrapper: JDBCWrapper) {
       } finally conn.close()
     }
 
-
-    val output: DataFrame = removeUselessColumns(data, params)
-    val (strRDD, schema) = dataFrameToRDD(sqlContext, output, params, format)
-    io.writeRDD(sqlContext, params, strRDD, schema, saveMode, format)
+    format
   }
 
   /**
@@ -215,7 +224,7 @@ private[snowflake] class SnowflakeWriter(jdbcWrapper: JDBCWrapper) {
     }
   }
 
-  private def prepareSchemaForJson(schema: StructType): StructType =
+  private[snowflake] def prepareSchemaForJson(schema: StructType): StructType =
     StructType.apply(schema.map{
       // Binary types will be converted to String type before COPY
       case field: StructField if field.dataType == BinaryType =>
@@ -224,7 +233,7 @@ private[snowflake] class SnowflakeWriter(jdbcWrapper: JDBCWrapper) {
     })
 
 
-  private def genConversionFunctionsForJson(schema: StructType,
+  private[snowflake] def genConversionFunctionsForJson(schema: StructType,
                                             params: MergedParameters): Array[Any => Any] =
     schema.fields.map(field =>
       field.dataType match {
@@ -242,6 +251,21 @@ private[snowflake] class SnowflakeWriter(jdbcWrapper: JDBCWrapper) {
         case _ => (input: Any) => input
       }
     )
+
+  /**
+   * DSv2 counterpart of removeUselessColumns: the input columns to keep, in column map order.
+   */
+  private[snowflake] def columnMapIndices(schema: StructType,
+                                          params: MergedParameters): Option[Array[Int]] =
+    params.columnMap.map(_.keys.toArray.map { name =>
+      val exact = schema.fieldNames.indexOf(name)
+      val index = if (exact >= 0) exact else schema.fieldNames.indexWhere(_.equalsIgnoreCase(name))
+      if (index < 0) {
+        throw new IllegalArgumentException(
+          s"Incorrect column name when column mapping: $name is not in ${schema.simpleString}")
+      }
+      index
+    })
 
   /**
    * If column mapping is enable, remove all useless columns from the input DataFrame

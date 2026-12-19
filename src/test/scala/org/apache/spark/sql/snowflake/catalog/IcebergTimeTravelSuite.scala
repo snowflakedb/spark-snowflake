@@ -18,10 +18,20 @@ package org.apache.spark.sql.snowflake.catalog
 import java.time.{LocalDateTime, ZoneId}
 
 import net.snowflake.spark.snowflake.{DefaultSource, Parameters}
+import net.snowflake.spark.snowflake.v2.{SnowflakeScan, SnowflakeV2}
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.connector.write.{LogicalWriteInfo, V1Write}
+import org.apache.spark.sql.connector.catalog.TableCapability
+import org.apache.spark.sql.connector.read.SupportsPushDownFilters
+import org.apache.spark.sql.connector.write.LogicalWriteInfo
 import org.apache.spark.sql.snowflake.catalog.IcebergTimeTravel._
-import org.apache.spark.sql.sources.{EqualTo, Filter}
+import org.apache.spark.sql.sources.{
+  EqualNullSafe,
+  EqualTo,
+  Filter,
+  In,
+  IsNotNull,
+  StringStartsWith
+}
 import org.apache.spark.sql.types.{IntegerType, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.scalatest.funsuite.AnyFunSuite
@@ -203,26 +213,16 @@ class IcebergTimeTravelSuite extends AnyFunSuite with LocalSparkSuite {
   private def stubbed(spec: Spec = Main, refs: Map[String, String] = Map.empty) =
     new StubbedTable(spec, refs)
 
-  private def relation(params: Map[String, String]): SnowflakeFallbackTable.SnowflakeRelation =
-    new DefaultSource().createRelation(spark.sqlContext, params, schema)
-      .asInstanceOf[SnowflakeFallbackTable.SnowflakeRelation]
-
-  // SnowflakeRelation is private to the connector package, so it is read by reflection
-  private def paramsOf(rel: AnyRef): Parameters.MergedParameters =
-    rel.getClass.getMethod("params").invoke(rel).asInstanceOf[Parameters.MergedParameters]
-
-  private def selectSql(rel: AnyRef): String = {
-    val method = rel.getClass.getDeclaredMethods.find(_.getName.endsWith("standardStatement")).get
-    method.setAccessible(true)
-    val statement = method.invoke(rel, Array("id"), Array.empty[Filter])
-    statement.getClass.getMethod("statementString").invoke(statement).asInstanceOf[String]
-  }
+  private def merged(params: Map[String, String]): Parameters.MergedParameters =
+    SnowflakeV2.parameters(spark, params)
 
   test("a time travel read sends the AT clause in the SELECT") {
-    val rel = relation(stubbed().table.scanParameters(Map("snapshot-id" -> "123")))
-    assert(paramsOf(rel).table.isEmpty)
-    assert(selectSql(rel) == s"""SELECT "ID" FROM (SELECT * FROM $sql AT(VERSION => 123))""")
-    assert(!paramsOf(rel).sfExtraOptions.contains("snapshot-id"))
+    val params = merged(stubbed().table.scanParameters(Map("snapshot-id" -> "123")))
+    assert(params.table.isEmpty)
+    val scan = SnowflakeV2.scanBuilder("t", params, schema).build().asInstanceOf[SnowflakeScan]
+    assert(scan.statement.statementString ==
+      s"""SELECT "ID" FROM (SELECT * FROM $sql AT(VERSION => 123))""")
+    assert(!params.sfExtraOptions.contains("snapshot-id"))
   }
 
   test("a read without options reads dbtable, and other read options reach the connector") {
@@ -384,7 +384,7 @@ class IcebergTimeTravelSuite extends AnyFunSuite with LocalSparkSuite {
       assert(params.get("dbtable").contains(sql))
     }
     // None of them reaches JDBC as a connection property
-    val jdbcProperties = paramsOf(relation(t.scanParameters(options))).sfExtraOptions.keySet
+    val jdbcProperties = merged(t.scanParameters(options)).sfExtraOptions.keySet
     assert(jdbcProperties.intersect(options.keySet.map(_.toLowerCase)).isEmpty)
   }
 
@@ -397,32 +397,50 @@ class IcebergTimeTravelSuite extends AnyFunSuite with LocalSparkSuite {
     assert(!merged.useStagingTable && merged.truncateTable)
   }
 
-  test("the V1 scan pushes columns and the filters Snowflake handles, as the V1 relation") {
-    val rel = relation(creds + ("dbtable" -> sql))
-    val builder = new SnowflakeFallbackTable.SnowflakeScanBuilder(rel)
-    val filters: Array[Filter] = Array(EqualTo("id", 1))
-    assert(builder.pushFilters(filters).toSeq == rel.unhandledFilters(filters).toSeq)
-    assert(builder.pushedFilters().toSeq == filters.toSeq)
-    builder.pruneColumns(schema)
-    assert(builder.build().readSchema() == schema)
+  test("the scan pushes the filters Snowflake handles into its SELECT, and leaves the rest") {
+    val builder = SnowflakeV2.scanBuilder("t", merged(creds + ("dbtable" -> sql)), schema)
+    val handled = EqualTo("id", 1)
+    val unhandled = EqualNullSafe("id", 1)
+    val filters = builder.asInstanceOf[SupportsPushDownFilters]
+    assert(filters.pushFilters(Array(handled, unhandled)).toSeq == Seq(unhandled))
+    assert(filters.pushedFilters().toSeq == Seq(handled))
+    val scan = builder.build().asInstanceOf[SnowflakeScan]
+    assert(scan.readSchema() == schema)
+    // The table name and the filter value are bound variables, shown with their values
+    assert(scan.statement.statementString ==
+      s"""SELECT "ID" FROM identifier(?)(Some($sql)) WHERE id = ?(Some(1))""")
+  }
+
+  test("filters on a quoted or nested column name are left to Spark") {
+    // DSv2 pushes such names quoted, as `my col` or s.a, which are not Snowflake identifiers
+    val builder = SnowflakeV2.scanBuilder("t", merged(creds + ("dbtable" -> sql)), schema)
+    val filters: Array[Filter] =
+      Array(IsNotNull("`my col`"), In("`my col`", Array(1)), StringStartsWith("s.a", "x"))
+    val pushdown = builder.asInstanceOf[SupportsPushDownFilters]
+    assert(pushdown.pushFilters(filters).toSeq == filters.toSeq)
+    assert(pushdown.pushedFilters().isEmpty)
+  }
+
+  test("reads and writes use DSv2, not the V1 fallback") {
+    assert(stubbed().table.capabilities().asScala == Set(TableCapability.BATCH_READ,
+      TableCapability.BATCH_WRITE, TableCapability.TRUNCATE))
   }
 
   test("a write checks spark.wap.branch and the loaded spec before writing") {
-    def insert(t: SnowflakeFallbackTable): Unit = {
+    def write(t: SnowflakeFallbackTable): Unit = {
       val info = new LogicalWriteInfo {
         override def options(): CaseInsensitiveStringMap =
           new CaseInsensitiveStringMap(Map.empty[String, String].asJava)
         override def queryId(): String = "q"
         override def schema(): StructType = IcebergTimeTravelSuite.this.schema
       }
-      t.newWriteBuilder(info).build().asInstanceOf[V1Write].toInsertableRelation
-        .insert(spark.emptyDataFrame, overwrite = false)
+      t.newWriteBuilder(info)
     }
     withConf("spark.wap.branch" -> "dev") {
-      val e = intercept[UnsupportedOperationException](insert(stubbed().table))
+      val e = intercept[UnsupportedOperationException](write(stubbed().table))
       assert(e.getMessage.contains("spark.wap.branch=dev"))
     }
-    intercept[UnsupportedOperationException](insert(stubbed(Branch("x")).table))
+    intercept[UnsupportedOperationException](write(stubbed(Branch("x")).table))
   }
 
   test("the Snowflake data source itself is unchanged") {

@@ -502,6 +502,19 @@ class FileUploadResult(val fileName: String,
                        val rowCount: Long) extends Serializable {
 }
 
+/** Unloaded stage files and the executor-side function that downloads one of them. */
+case class StageDownloadSource(fileNames: List[String],
+                               downloadFile: String => InputStream,
+                               expectedPartitionCount: Int)
+
+/** Everything an executor needs to upload one task's rows to the stage. */
+case class StageUploadContext(format: SupportedFormat,
+                              schema: StructType,
+                              compress: Boolean,
+                              directory: String,
+                              storageInfo: Option[Map[String, String]],
+                              fileTransferMetadatas: List[SnowflakeFileTransferMetadata])
+
 private[io] class SingleElementIterator(fileUploadResult: FileUploadResult)
   extends Iterator[FileUploadResult] {
   private var data: Option[FileUploadResult] = Some(fileUploadResult)
@@ -990,7 +1003,49 @@ sealed trait CloudStorage {
   def download(sc: SparkContext,
                format: SupportedFormat = SupportedFormat.CSV,
                compress: Boolean = true,
-               subDir: String = ""): RDD[String]
+               subDir: String = ""): RDD[String] = {
+    val source = downloadSource(format, compress, subDir)
+    new SnowflakeRDD(
+      sc, source.fileNames, format, source.downloadFile, source.expectedPartitionCount)
+  }
+
+  /**
+   * The unloaded files and how to download one of them on an executor.
+   * Must be called on the driver while the connection is open.
+   */
+  def downloadSource(format: SupportedFormat,
+                     compress: Boolean,
+                     subDir: String): StageDownloadSource
+
+  /**
+   * Driver side of a distributed upload: what each task needs to upload one file to the stage.
+   * Must be called on the driver while the connection is open.
+   */
+  private[snowflake] def prepareUpload(partitionCount: Int,
+                                       format: SupportedFormat,
+                                       schema: StructType,
+                                       compress: Boolean,
+                                       dir: String): StageUploadContext = {
+    if (format == SupportedFormat.PARQUET) {
+      this.avroSchema = Some(io.ParquetUtils.convertStructToAvro(schema).toString())
+    }
+    StageUploadContext(format, schema, compress, dir,
+      Some(getStageInfo(isWrite = true)._1), Nil)
+  }
+
+  /** Uploads the rows of one task as one stage file. Called on an executor. */
+  private[snowflake] def uploadTaskPartition(rows: Iterator[Any],
+                                             context: StageUploadContext,
+                                             partitionID: Int): FileUploadResult = {
+    SparkConnectorContext.recordConfig()
+    val metadata = context.fileTransferMetadatas match {
+      case Nil => None
+      case one :: Nil if !one.isForOneFile => Some(one)
+      case many => Some(many(partitionID))
+    }
+    uploadPartition(rows, context.format, context.schema, context.compress,
+      context.directory, partitionID, context.storageInfo, metadata).next()
+  }
 
   protected def createDownloadStream(
                                       fileName: String,
@@ -1048,15 +1103,12 @@ case class InternalAzureStorage(override protected val param: MergedParameters,
     (storageInfo, fileList)
   }
 
-  def download(sc: SparkContext,
-               format: SupportedFormat = SupportedFormat.CSV,
-               compress: Boolean = true,
-               subDir: String = ""): RDD[String] = {
+  override def downloadSource(format: SupportedFormat,
+                              compress: Boolean,
+                              subDir: String): StageDownloadSource = {
     val (stageInfo, fileList) = getStageInfo(isWrite = false)
-    new SnowflakeRDD(
-      sc,
+    StageDownloadSource(
       fileList,
-      format,
       createDownloadStreamWithRetry(
         _,
         compress,
@@ -1346,14 +1398,11 @@ case class ExternalAzureStorage(override protected val param: MergedParameters,
 
   }
 
-  override def download(sc: SparkContext,
-                        format: SupportedFormat,
-                        compress: Boolean,
-                        subDir: String): RDD[String] = {
-    new SnowflakeRDD(
-      sc,
+  override def downloadSource(format: SupportedFormat,
+                              compress: Boolean,
+                              subDir: String): StageDownloadSource = {
+    StageDownloadSource(
       getFileNames(subDir),
-      format,
       createDownloadStreamWithRetry(
         _,
         compress,
@@ -1432,15 +1481,12 @@ case class InternalS3Storage(override protected val param: MergedParameters,
     (storageInfo, fileList)
   }
 
-  override def download(sc: SparkContext,
-                        format: SupportedFormat = SupportedFormat.CSV,
-                        compress: Boolean = true,
-                        subDir: String = ""): RDD[String] = {
+  override def downloadSource(format: SupportedFormat,
+                              compress: Boolean,
+                              subDir: String): StageDownloadSource = {
     val (stageInfo, fileList) = getStageInfo(isWrite = false)
-    new SnowflakeRDD(
-      sc,
+    StageDownloadSource(
       fileList,
-      format,
       createDownloadStreamWithRetry(
         _,
         compress,
@@ -1736,14 +1782,11 @@ case class ExternalS3Storage(override protected val param: MergedParameters,
     if (compress) new GZIPInputStream(inputStream) else inputStream
   }
 
-  override def download(sc: SparkContext,
-                        format: SupportedFormat,
-                        compress: Boolean,
-                        subDir: String): RDD[String] =
-    new SnowflakeRDD(
-      sc,
+  override def downloadSource(format: SupportedFormat,
+                              compress: Boolean,
+                              subDir: String): StageDownloadSource =
+    StageDownloadSource(
       getFileNames(subDir),
-      format,
       createDownloadStreamWithRetry(
         _,
         compress,
@@ -1783,8 +1826,7 @@ case class InternalGcsStorage(override protected val param: MergedParameters,
   // Generate file transfer metadata objects for file upload. On GCS,
   // the file transfer metadata is pre-signed URL and related metadata.
   // This function is called on Master node.
-  private def generateFileTransferMetadatas(data: RDD[Any],
-                                            format: SupportedFormat,
+  private def generateFileTransferMetadatas(format: SupportedFormat,
                                             compress: Boolean,
                                             dir: String,
                                             fileCount: Int)
@@ -1792,7 +1834,7 @@ case class InternalGcsStorage(override protected val param: MergedParameters,
     CloudStorageOperations.log.info(
       s"""${SnowflakeResultSetRDD.MASTER_LOG_PREFIX}:
          | Begin to retrieve pre-signed URL or down-scoped token for
-         | ${data.getNumPartitions} files by calling
+         | ${fileCount} files by calling
          | PUT command.
          |""".stripMargin.filter(_ >= ' '))
 
@@ -1838,14 +1880,14 @@ case class InternalGcsStorage(override protected val param: MergedParameters,
       // to indicate the progress for big data.
       if ((index % printStep) == (printStep - 1)) {
         StorageUtils.logPresignedUrlGenerateProgress(
-          data.getNumPartitions, index + 1, startTime, useDownScopedToken)
+          fileCount, index + 1, startTime, useDownScopedToken)
       }
       index += 1
     }
 
     // Output the total time for retrieving pre-signed URLs
     StorageUtils.logPresignedUrlGenerateProgress(
-      data.getNumPartitions, index, startTime, useDownScopedToken)
+      fileCount, index, startTime, useDownScopedToken)
 
     result.toList
   }
@@ -1873,7 +1915,7 @@ case class InternalGcsStorage(override protected val param: MergedParameters,
 
     // Generate one pre-signed for each partition.
     val metadatas = generateFileTransferMetadatas(
-      data, format, compress, directory, data.getNumPartitions)
+      format, compress, directory, data.getNumPartitions)
 
     // If the partition count is 0, no metadata is created.
     val oneMetadataPerFile = metadatas.nonEmpty && metadatas.head.isForOneFile
@@ -1926,11 +1968,22 @@ case class InternalGcsStorage(override protected val param: MergedParameters,
     result
   }
 
+  override private[snowflake] def prepareUpload(partitionCount: Int,
+                                                format: SupportedFormat,
+                                                schema: StructType,
+                                                compress: Boolean,
+                                                dir: String): StageUploadContext = {
+    if (format == SupportedFormat.PARQUET) {
+      this.avroSchema = Some(io.ParquetUtils.convertStructToAvro(schema).toString())
+    }
+    StageUploadContext(format, schema, compress, dir, None,
+      generateFileTransferMetadatas(format, compress, dir, partitionCount))
+  }
+
   // GCS doesn't support streaming yet
-  def download(sc: SparkContext,
-               format: SupportedFormat = SupportedFormat.CSV,
-               compress: Boolean = true,
-               subDir: String = ""): RDD[String] = {
+  override def downloadSource(format: SupportedFormat,
+                              compress: Boolean,
+                              subDir: String): StageDownloadSource = {
     throw new SnowflakeConnectorFeatureNotSupportException(
       "Internal error: download() should not be called for GCS")
   }
