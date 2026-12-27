@@ -18,7 +18,7 @@ package org.apache.spark.sql.snowflake.catalog
 import java.time.{LocalDateTime, ZoneId}
 
 import net.snowflake.spark.snowflake.{DefaultSource, Parameters}
-import net.snowflake.spark.snowflake.v2.{SnowflakeScan, SnowflakeV2}
+import net.snowflake.spark.snowflake.v2.SnowflakeV2
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.connector.catalog.{SupportsRead, TableCapability}
 import org.apache.spark.sql.connector.read.SupportsPushDownFilters
@@ -219,9 +219,9 @@ class IcebergTimeTravelSuite extends AnyFunSuite with LocalSparkSuite {
   test("a time travel read sends the AT clause in the SELECT") {
     val params = merged(stubbed().table.scanParameters(Map("snapshot-id" -> "123")))
     assert(params.table.isEmpty)
-    val scan = SnowflakeV2.scanBuilder("t", params, schema).build().asInstanceOf[SnowflakeScan]
-    assert(scan.statement.statementString ==
-      s"""SELECT "ID" FROM (SELECT * FROM $sql AT(VERSION => 123))""")
+    val scan = SnowflakeV2.scanBuilder("t", params, schema).build()
+    assert(scan.description() ==
+      s"""SnowflakeScan t [SELECT "ID" FROM (SELECT * FROM $sql AT(VERSION => 123))]""")
     assert(!params.sfExtraOptions.contains("snapshot-id"))
   }
 
@@ -404,11 +404,11 @@ class IcebergTimeTravelSuite extends AnyFunSuite with LocalSparkSuite {
     val filters = builder.asInstanceOf[SupportsPushDownFilters]
     assert(filters.pushFilters(Array(handled, unhandled)).toSeq == Seq(unhandled))
     assert(filters.pushedFilters().toSeq == Seq(handled))
-    val scan = builder.build().asInstanceOf[SnowflakeScan]
+    val scan = builder.build()
     assert(scan.readSchema() == schema)
     // The table name and the filter value are bound variables, shown with their values
-    assert(scan.statement.statementString ==
-      s"""SELECT "ID" FROM identifier(?)(Some($sql)) WHERE id = ?(Some(1))""")
+    assert(scan.description() ==
+      s"""SnowflakeScan t [SELECT "ID" FROM identifier(?)(Some($sql)) WHERE id = ?(Some(1))]""")
   }
 
   test("filters on a quoted or nested column name are left to Spark") {
@@ -448,7 +448,6 @@ class IcebergTimeTravelSuite extends AnyFunSuite with LocalSparkSuite {
     val table = new DefaultSource().getTable(schema, Array.empty, options.asJava)
     val scan = table.asInstanceOf[SupportsRead]
       .newScanBuilder(new CaseInsensitiveStringMap(options.asJava)).build()
-    assert(scan.asInstanceOf[SnowflakeScan].statement.statementString ==
-      "SELECT \"ID\" FROM identifier(?)(Some(T))")
+    assert(scan.description().endsWith(" [SELECT \"ID\" FROM identifier(?)(Some(T))]"))
   }
 }

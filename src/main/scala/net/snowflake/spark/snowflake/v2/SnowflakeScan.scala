@@ -37,7 +37,7 @@ import org.slf4j.LoggerFactory
  * @param tableName  the table name shown in plans
  * @param fullSchema the schema of what `params` reads
  */
-class SnowflakeScanBuilder(
+private[snowflake] class SnowflakeScanBuilder(
     tableName: String,
     params: MergedParameters,
     fullSchema: StructType)
@@ -89,7 +89,7 @@ private object SnowflakeScanBuilder {
   private val log = LoggerFactory.getLogger(classOf[SnowflakeScanBuilder])
 }
 
-case class SnowflakeScan(
+private[snowflake] case class SnowflakeScan(
     tableName: String,
     params: MergedParameters,
     fullSchema: StructType,
@@ -151,13 +151,14 @@ case class SnowflakeScan(
   override def createReaderFactory(): PartitionReaderFactory = planned._2
 }
 
-case class SnowflakeArrowInputPartition(resultSet: SnowflakeResultSetSerializable, index: Int)
+private[snowflake] case class SnowflakeArrowInputPartition(
+    resultSet: SnowflakeResultSetSerializable, index: Int)
   extends InputPartition
 
-case class SnowflakeStageInputPartition(fileNames: List[String], index: Int)
+private[snowflake] case class SnowflakeStageInputPartition(fileNames: List[String], index: Int)
   extends InputPartition
 
-case class SnowflakeArrowReaderFactory(
+private[snowflake] case class SnowflakeArrowReaderFactory(
     schema: StructType,
     proxyInfo: Option[ProxyInfo],
     queryID: String,
@@ -172,7 +173,7 @@ case class SnowflakeArrowReaderFactory(
   }
 }
 
-case class SnowflakeStageReaderFactory(
+private[snowflake] case class SnowflakeStageReaderFactory(
     schema: StructType,
     format: SupportedFormat,
     downloadFile: String => InputStream)

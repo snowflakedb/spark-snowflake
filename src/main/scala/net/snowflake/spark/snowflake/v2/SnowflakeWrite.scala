@@ -41,7 +41,7 @@ import scala.util.control.NonFatal
  *
  * @param tableName the table name shown in plans
  */
-class SnowflakeWriteBuilder(
+private[snowflake] class SnowflakeWriteBuilder(
     tableName: String,
     params: MergedParameters,
     dataSchema: StructType,
@@ -59,7 +59,7 @@ class SnowflakeWriteBuilder(
     if (truncateFirst) SaveMode.Overwrite else SaveMode.Append, jdbcWrapper)
 }
 
-class SnowflakeWrite(
+private[snowflake] class SnowflakeWrite(
     tableName: String,
     params: MergedParameters,
     dataSchema: StructType,
@@ -82,7 +82,7 @@ class SnowflakeWrite(
  * @param saveMode Append or Overwrite from Spark's DSv2 write; any mode from DefaultSource's save,
  *                 which COPY INTO and the table creation follow as they always have
  */
-class SnowflakeBatchWrite(
+private[snowflake] class SnowflakeBatchWrite(
     params: MergedParameters,
     dataSchema: StructType,
     saveMode: SaveMode,
@@ -152,7 +152,7 @@ class SnowflakeBatchWrite(
   }
 }
 
-object SnowflakeBatchWrite {
+private[snowflake] object SnowflakeBatchWrite {
 
   /**
    * Writes `data` with the DSv2 write itself, for writes Spark doesn't plan as DSv2 writes:
@@ -194,9 +194,10 @@ object SnowflakeBatchWrite {
   }
 }
 
-case class SnowflakeWriterCommitMessage(result: FileUploadResult) extends WriterCommitMessage
+private[snowflake] case class SnowflakeWriterCommitMessage(result: FileUploadResult)
+  extends WriterCommitMessage
 
-case class SnowflakeDataWriterFactory(
+private[snowflake] case class SnowflakeDataWriterFactory(
     storage: CloudStorage,
     context: StageUploadContext,
     dataSchema: StructType,
@@ -214,7 +215,8 @@ case class SnowflakeDataWriterFactory(
  * uploads them as one stage file on commit, reusing the DSv1 per-partition upload (retries,
  * backoff, abandoning partial files).
  */
-class SnowflakeDataWriter(factory: SnowflakeDataWriterFactory, partitionId: Int)
+private[snowflake] class SnowflakeDataWriter(
+    factory: SnowflakeDataWriterFactory, partitionId: Int)
   extends DataWriter[InternalRow] {
 
   import factory._
@@ -251,7 +253,7 @@ class SnowflakeDataWriter(factory: SnowflakeDataWriterFactory, partitionId: Int)
   }
 }
 
-object SnowflakeDataWriter {
+private[snowflake] object SnowflakeDataWriter {
   /**
    * Converts a row to what the upload of format expects: a CSV or JSON line, or the row itself
    * for Parquet.

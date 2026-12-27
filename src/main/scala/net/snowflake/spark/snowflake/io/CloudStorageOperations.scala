@@ -503,17 +503,19 @@ class FileUploadResult(val fileName: String,
 }
 
 /** Unloaded stage files and the executor-side function that downloads one of them. */
-case class StageDownloadSource(fileNames: List[String],
-                               downloadFile: String => InputStream,
-                               expectedPartitionCount: Int)
+private[snowflake] case class StageDownloadSource(
+    fileNames: List[String],
+    downloadFile: String => InputStream,
+    expectedPartitionCount: Int)
 
 /** Everything an executor needs to upload one task's rows to the stage. */
-case class StageUploadContext(format: SupportedFormat,
-                              schema: StructType,
-                              compress: Boolean,
-                              directory: String,
-                              storageInfo: Option[Map[String, String]],
-                              fileTransferMetadatas: List[SnowflakeFileTransferMetadata])
+private[snowflake] case class StageUploadContext(
+    format: SupportedFormat,
+    schema: StructType,
+    compress: Boolean,
+    directory: String,
+    storageInfo: Option[Map[String, String]],
+    fileTransferMetadatas: List[SnowflakeFileTransferMetadata])
 
 private[io] class SingleElementIterator(fileUploadResult: FileUploadResult)
   extends Iterator[FileUploadResult] {

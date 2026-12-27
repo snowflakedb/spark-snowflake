@@ -85,6 +85,13 @@ class SnowflakeSourceSuite extends AnyFunSuite with BeforeAndAfterAll {
       TableCapability.V1_BATCH_WRITE, TableCapability.TRUNCATE))
   }
 
+  test("a read with a user schema registers the connector's redacted options") {
+    val key = "spark.sql.redaction.options.regex"
+    spark.conf.unset(key)
+    spark.read.format("snowflake").options(options).schema(schema).load()
+    assert(spark.conf.get(key).contains("pem_private_key"), spark.conf.get(key))
+  }
+
   test("a save to an existing table: Ignore doesn't write, ErrorIfExists fails") {
     val source = new DefaultSource(ExistingTable)
     val df = spark.createDataFrame(spark.sparkContext.emptyRDD[org.apache.spark.sql.Row], schema)
@@ -157,8 +164,8 @@ class SnowflakeSourceSuite extends AnyFunSuite with BeforeAndAfterAll {
     def saveAsTable(): Unit =
       spark.range(1).write.format("snowflake").options(options).saveAsTable("saved")
     val e = intercept[Exception](saveAsTable())
-    // Spark 3.5.0 rejects the append to the session catalog's DSv1 table before the connector sees
-    // it; later 3.5 releases and Spark 4 reach the connector's check
+    // Spark 3.5.0 through 3.5.2 reject the append to the session catalog's DSv1 table before the
+    // connector sees it; Spark 3.5.3 and later, and Spark 4, reach the connector's check
     assert(messages(e).contains("saveAsTable") ||
       messages(e).contains("does not support append in batch mode"), messages(e))
     assert(!spark.catalog.tableExists("saved"))

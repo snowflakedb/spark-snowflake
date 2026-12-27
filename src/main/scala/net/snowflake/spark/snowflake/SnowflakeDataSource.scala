@@ -62,6 +62,7 @@ abstract class SnowflakeDataSource(jdbcWrapper: JDBCWrapper)
       schema: StructType,
       partitioning: Array[Transform],
       properties: util.Map[String, String]): Table = {
+    ensureConnectorOptionsRedacted(SparkSession.active)
     val options = SnowflakeTable.options(properties.asScala.toMap)
     SnowflakeTable.requireUrl(options)
     new SnowflakeTable(schema, options, jdbcWrapper)
