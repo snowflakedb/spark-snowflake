@@ -280,7 +280,8 @@ private[snowflake] object Conversions {
       case DateType => parseDate(data.asText(), isIR)
       case DoubleType => data.asDouble()
       case FloatType => data.asDouble().toFloat
-      case DecimalType() => data.decimalValue()
+      case DecimalType() =>
+        if (isIR) Decimal(data.decimalValue()) else data.decimalValue()
       case IntegerType => data.asInt()
       case LongType => data.asLong()
       case ShortType => data.shortValue()

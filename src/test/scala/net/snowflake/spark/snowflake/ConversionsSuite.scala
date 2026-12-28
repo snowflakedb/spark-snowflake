@@ -22,6 +22,7 @@ import java.sql.{Date, Timestamp}
 import net.snowflake.client.jdbc.internal.fasterxml.jackson.databind.ObjectMapper
 import org.scalatest.funsuite.AnyFunSuite
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.types._
 
 /**
@@ -203,5 +204,16 @@ class ConversionsSuite extends AnyFunSuite {
     assert(result.getMap(12) == Map("b" -> 2, "a" -> 1, "c" -> 3))
     assert(result.getStruct(13) == Row(123, "str1"))
 
+  }
+
+  test("JSON decimals convert to Catalyst Decimal for internal rows") {
+    val schema = new StructType()
+      .add("d", DecimalType(38, 2))
+      .add("a", ArrayType(DecimalType(38, 2)))
+    val row = Conversions
+      .jsonStringToRow[InternalRow](mapper.readTree("""{"d": 12.34, "a": [5.67]}"""), schema)
+      .asInstanceOf[InternalRow]
+    assert(row.getDecimal(0, 38, 2) == Decimal(BigDecimal("12.34")))
+    assert(row.getArray(1).getDecimal(0, 38, 2) == Decimal(BigDecimal("5.67")))
   }
 }

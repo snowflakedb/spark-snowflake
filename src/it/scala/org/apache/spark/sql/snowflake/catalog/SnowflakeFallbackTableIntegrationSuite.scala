@@ -88,7 +88,7 @@ class SnowflakeFallbackTableIntegrationSuite extends IntegrationSuiteBase {
 
   test("scan uses DSv2 with column, filter and limit pushdown") {
     val df = sparkSession.sql(s"SELECT ID, NAME FROM $qualified WHERE ID > 1 LIMIT 5")
-    val plan = df.queryExecution.optimizedPlan.toString
+    val plan = df.queryExecution.executedPlan.toString
     assert(plan.contains("SnowflakeScan"), plan)
     assert(plan.contains("WHERE"), plan)
     assert(plan.contains("LIMIT 5"), plan)
@@ -96,7 +96,11 @@ class SnowflakeFallbackTableIntegrationSuite extends IntegrationSuiteBase {
   }
 
   test("Arrow and COPY UNLOAD reads return the same rows") {
-    Seq("false", "true").foreach { unload =>
+    // GCS doesn't support COPY UNLOAD reads
+    val modes =
+      if ("gcp".equals(System.getenv("SNOWFLAKE_TEST_ACCOUNT"))) Seq("false")
+      else Seq("false", "true")
+    modes.foreach { unload =>
       val result = sparkSession.read
         .option("use_copy_unload", unload)
         .table(qualified)

@@ -331,23 +331,32 @@ private[snowflake] object ServerConnection {
     def hasConnectionID(id: String): Boolean =
       providedConn.contains(id)
 
+    // The parameters of connections already handed out. Parameters merged after the hand-out
+    // must still match the cache key of the parameters merged before it.
+    private val handedOutParameters = mutable.Map[String, Map[String, String]]()
+
     def getConnection(id: String): Option[Connection] = this.synchronized {
       val result = providedConn.get(id)
       if (result.isDefined) {
+        handedOutParameters.put(id, parametersOf(result.get))
         providedConn.remove(id)
       }
       result
     }
 
-    def getParameters(id: String): Map[String, String] =
-      providedConn.get(id) match {
-        case Some(sfConn: SnowflakeConnectionImpl) =>
-          val map = mutable.Map[String, String]()
-          map.put(PARAM_SF_URL, sfConn.getSfSession.getUrl)
-          map.put(PARAM_SF_USER, sfConn.getSfSession.getUser)
-          map.toMap
-        case _ => Map.empty
-      }
+    def getParameters(id: String): Map[String, String] = this.synchronized {
+      providedConn.get(id).map(parametersOf)
+        .orElse(handedOutParameters.get(id))
+        .getOrElse(Map.empty)
+    }
+
+    private def parametersOf(conn: Connection): Map[String, String] = conn match {
+      case sfConn: SnowflakeConnectionImpl =>
+        Map(
+          PARAM_SF_URL -> sfConn.getSfSession.getUrl,
+          PARAM_SF_USER -> sfConn.getSfSession.getUser)
+      case _ => Map.empty
+    }
   }
 }
 
