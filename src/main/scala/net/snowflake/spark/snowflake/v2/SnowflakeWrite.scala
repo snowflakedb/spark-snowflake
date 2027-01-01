@@ -16,9 +16,6 @@
 
 package net.snowflake.spark.snowflake.v2
 
-import java.io._
-import java.nio.charset.StandardCharsets
-
 import net.snowflake.spark.snowflake._
 import net.snowflake.spark.snowflake.DefaultJDBCWrapper.DataBaseOperations
 import net.snowflake.spark.snowflake.Parameters.MergedParameters
@@ -211,9 +208,9 @@ private[snowflake] case class SnowflakeDataWriterFactory(
 }
 
 /**
- * Converts the rows of one task to the upload format and spills them to a local file, then
- * uploads them as one stage file on commit, reusing the DSv1 per-partition upload (retries,
- * backoff, abandoning partial files).
+ * Converts the rows of one task to the upload format and streams them to one stage file, as the
+ * DSv1 upload did. Commit finishes the file; abort discards it, so a failed task attempt leaves no
+ * file, and COPY INTO loads only the files of committed tasks.
  */
 private[snowflake] class SnowflakeDataWriter(
     factory: SnowflakeDataWriterFactory, partitionId: Int)
@@ -224,7 +221,6 @@ private[snowflake] class SnowflakeDataWriter(
   private val toRow = CatalystTypeConverters.createToScalaConverter(dataSchema)
   private val projectedSchema =
     columnIndices.fold(dataSchema)(ix => StructType(ix.map(dataSchema(_))))
-  private val stringRows = context.format != SupportedFormat.PARQUET
   private val jsonWriter = context.format match {
     case SupportedFormat.JSON =>
       Some(new SnowflakeV2SparkUtils.JsonRowWriter(
@@ -234,22 +230,20 @@ private[snowflake] class SnowflakeDataWriter(
   private val convert =
     SnowflakeDataWriter.converter(context.format, projectedSchema, params, jsonWriter)
 
-  private val spill = new SpillFile(stringRows)
+  private val upload = storage.openTaskPartition(context, partitionId)
 
   override def write(record: InternalRow): Unit = {
     val row = toRow(record).asInstanceOf[Row]
     val projected = columnIndices.fold(row)(ix => Row.fromSeq(ix.map(row.get)))
-    spill.add(convert(projected))
+    upload.write(convert(projected))
   }
 
-  override def commit(): WriterCommitMessage =
-    SnowflakeWriterCommitMessage(
-      storage.uploadTaskPartition(spill.readBack(), context, partitionId))
+  override def commit(): WriterCommitMessage = SnowflakeWriterCommitMessage(upload.commit())
 
-  override def abort(): Unit = close()
+  override def abort(): Unit = upload.abort()
 
   override def close(): Unit = {
-    try jsonWriter.foreach(_.close()) finally spill.delete()
+    try jsonWriter.foreach(_.close()) finally upload.abort()
   }
 }
 
@@ -277,68 +271,5 @@ private[snowflake] object SnowflakeDataWriter {
         .asInstanceOf[InternalRow])
     case SupportedFormat.PARQUET =>
       row => row
-  }
-}
-
-/** Rows of one task, written to a local file and read back once for upload. */
-private class SpillFile(stringRows: Boolean) {
-
-  private val file = SnowflakeV2SparkUtils.createLocalTempFile("snowflake-upload-")
-  private var out: DataOutputStream =
-    new DataOutputStream(new BufferedOutputStream(new FileOutputStream(file), 1 << 16))
-  private var objects: ObjectOutputStream = if (stringRows) null else new ObjectOutputStream(out)
-  private var in: DataInputStream = _
-  private var count: Long = 0
-
-  def add(element: Any): Unit = {
-    if (stringRows) {
-      val bytes = element.asInstanceOf[String].getBytes(StandardCharsets.UTF_8)
-      out.writeInt(bytes.length)
-      out.write(bytes)
-    } else {
-      objects.writeObject(element)
-      // Don't keep every row alive in the stream's back-reference table
-      if (count % 1000 == 999) objects.reset()
-    }
-    count += 1
-  }
-
-  def readBack(): Iterator[Any] = {
-    closeOutput()
-    in = new DataInputStream(new BufferedInputStream(new FileInputStream(file), 1 << 16))
-    val objectsIn = if (stringRows || count == 0) null else new ObjectInputStream(in)
-    val total = count
-    new Iterator[Any] {
-      private var remaining = total
-      override def hasNext: Boolean = remaining > 0
-      override def next(): Any = {
-        if (remaining <= 0) throw new NoSuchElementException()
-        remaining -= 1
-        if (stringRows) {
-          val bytes = new Array[Byte](in.readInt())
-          in.readFully(bytes)
-          new String(bytes, StandardCharsets.UTF_8)
-        } else {
-          objectsIn.readObject()
-        }
-      }
-    }
-  }
-
-  private def closeOutput(): Unit = {
-    if (objects != null) objects.close()
-    if (out != null) out.close()
-    objects = null
-    out = null
-  }
-
-  def delete(): Unit = {
-    try {
-      closeOutput()
-      if (in != null) in.close()
-      in = null
-    } finally {
-      file.delete()
-    }
   }
 }

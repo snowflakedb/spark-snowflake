@@ -15,23 +15,14 @@
  */
 package org.apache.spark.sql.snowflake
 
-import java.io.{CharArrayWriter, File}
+import java.io.CharArrayWriter
 
-import org.apache.spark.SparkEnv
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.json.{JSONOptions, JacksonGenerator}
 import org.apache.spark.sql.types.StructType
 
 /** Spark internals used by the DSv2 write path, which runs in executor tasks. */
 object SnowflakeV2SparkUtils {
-
-  /** A new file in one of Spark's local scratch directories. */
-  def createLocalTempFile(prefix: String): File = {
-    val dir = Option(SparkEnv.get)
-      .map(env => new File(org.apache.spark.util.Utils.getLocalDir(env.conf)))
-      .getOrElse(new File(System.getProperty("java.io.tmpdir")))
-    File.createTempFile(prefix, ".tmp", dir)
-  }
 
   /** Converts rows to JSON lines the way Dataset.toJSON does. */
   class JsonRowWriter(schema: StructType, timeZoneId: String) {

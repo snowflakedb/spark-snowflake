@@ -16,12 +16,14 @@
 
 package net.snowflake.spark.snowflake.v2
 
+import java.io.{ByteArrayOutputStream, FileOutputStream}
+import java.nio.file.Files
 import java.sql.{Date, Timestamp}
 import java.time.Instant
 
 import net.snowflake.spark.snowflake.{Conversions, Parameters}
 import net.snowflake.spark.snowflake.Parameters.MergedParameters
-import net.snowflake.spark.snowflake.io.SupportedFormat
+import net.snowflake.spark.snowflake.io.{ParquetUtils, StageFileWriter, SupportedFormat}
 import net.snowflake.spark.snowflake.io.SupportedFormat.SupportedFormat
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.catalyst.CatalystTypeConverters
@@ -125,27 +127,39 @@ class SnowflakeDataWriterSuite extends AnyFunSuite with BeforeAndAfterAll {
       SnowflakeWriteFormat.columnMapIndices(schema, params("columnmap" -> "Map(NOPE -> C1)")))
   }
 
-  test("spilled rows read back unchanged") {
-    val strings = Seq("a|b", "multi\nline", "unicode \u00e9\u4e2d", "") ++
-      (1 to 2500).map(_.toString)
-    val stringSpill = new SpillFile(stringRows = true)
-    try {
-      strings.foreach(stringSpill.add)
-      assert(stringSpill.readBack().toList == strings)
-    } finally {
-      stringSpill.delete()
+  test("lines stream to the stage file as they are written, and the stream stays open") {
+    var closed = false
+    val out = new ByteArrayOutputStream() {
+      override def close(): Unit = closed = true
     }
+    val writer = new StageFileWriter(SupportedFormat.CSV, csvSchema, None, params(), out)
+    val written = Seq("1|\"a\"", "2|\"multi\nline\"", "3|\"unicode \u00e9\u4e2d\"")
+    writer.write(written.head)
+    assert(out.toString("UTF-8") == "1|\"a\"\n")
+    written.tail.foreach(writer.write)
+    writer.finishRows()
+    assert(out.toString("UTF-8") == written.map(_ + "\n").mkString)
+    assert(writer.rowCount == 3)
+    assert(writer.dataSize == out.size())
+    assert(!closed)
+  }
 
-    val parquetRows = (1 to 2500).map(i => Row(i, s"name $i", null))
-    val rowSpill = new SpillFile(stringRows = false)
+  test("Parquet rows stream to the stage file, which finishing closes") {
+    val parquetSchema = StructType(Seq(
+      StructField("ID", IntegerType), StructField("NAME", StringType)))
+    val dir = Files.createTempDirectory("stage-file-writer")
     try {
-      parquetRows.foreach(rowSpill.add)
-      assert(rowSpill.readBack().toList == parquetRows)
+      val file = dir.resolve("0.parquet").toFile
+      val writer = new StageFileWriter(SupportedFormat.PARQUET, parquetSchema,
+        Some(ParquetUtils.convertStructToAvro(parquetSchema).toString()), params(),
+        new FileOutputStream(file))
+      val written = (1 to 2500).map(i => Row(i, if (i % 3 == 0) null else s"name $i"))
+      written.foreach(writer.write)
+      writer.finishRows()
+      assert(writer.rowCount == 2500)
+      assert(spark.read.parquet(file.getPath).collect().sortBy(_.getInt(0)).toSeq == written)
     } finally {
-      rowSpill.delete()
+      Files.walk(dir).sorted(java.util.Comparator.reverseOrder()).forEach(Files.delete(_))
     }
-
-    val empty = new SpillFile(stringRows = false)
-    try assert(empty.readBack().isEmpty) finally empty.delete()
   }
 }
