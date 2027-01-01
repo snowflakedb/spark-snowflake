@@ -43,14 +43,10 @@ import net.snowflake.spark.snowflake.Parameters.MergedParameters
 import net.snowflake.spark.snowflake.io.SupportedFormat.SupportedFormat
 import net.snowflake.spark.snowflake.DefaultJDBCWrapper.DataBaseOperations
 import net.snowflake.spark.snowflake.test.{TestHook, TestHookFlag}
-import org.apache.avro.Schema
 import org.apache.avro.file.DataFileWriter
-import org.apache.avro.generic.{GenericData, GenericDatumWriter, GenericRecord}
+import org.apache.avro.generic.{GenericDatumWriter, GenericRecord}
 import org.apache.commons.io.IOUtils
-import org.apache.hadoop.conf.Configuration
-import org.apache.parquet.avro.AvroParquetWriter
-import org.apache.parquet.hadoop.metadata.CompressionCodecName
-import org.apache.spark.{SparkContext, TaskContext}
+import org.apache.spark.{SparkContext, TaskContext, TaskKilledException}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.types.StructType
@@ -502,18 +498,20 @@ class FileUploadResult(val fileName: String,
                        val rowCount: Long) extends Serializable {
 }
 
-private[io] class SingleElementIterator(fileUploadResult: FileUploadResult)
-  extends Iterator[FileUploadResult] {
-  private var data: Option[FileUploadResult] = Some(fileUploadResult)
+/** Unloaded stage files and the executor-side function that downloads one of them. */
+private[snowflake] case class StageDownloadSource(
+    fileNames: List[String],
+    downloadFile: String => InputStream,
+    expectedPartitionCount: Int)
 
-  override def hasNext: Boolean = data.isDefined
-
-  override def next(): FileUploadResult = {
-    val result = data.get
-    data = None
-    result
-  }
-}
+/** Everything an executor needs to upload one task's rows to the stage. */
+private[snowflake] case class StageUploadContext(
+    format: SupportedFormat,
+    schema: StructType,
+    compress: Boolean,
+    directory: String,
+    storageInfo: Option[Map[String, String]],
+    fileTransferMetadatas: List[SnowflakeFileTransferMetadata])
 
 private[io] object StorageInfo {
   @inline val BUCKET_NAME = "bucketName"
@@ -575,13 +573,6 @@ sealed trait CloudStorage {
              compress: Boolean): OutputStream =
     createUploadStream(fileName, dir, compress, getStageInfo(isWrite = true)._1)
 
-  def upload(data: RDD[Any],
-             format: SupportedFormat = SupportedFormat.CSV,
-             schema: StructType,
-             dir: Option[String],
-             compress: Boolean = true): List[FileUploadResult] =
-    uploadRDD(data, format, schema, dir, compress, getStageInfo(isWrite = true)._1)
-
   private[io] def checkUploadMetadata(storageInfo: Option[Map[String, String]],
                                       fileTransferMetadata: Option[SnowflakeFileTransferMetadata]
                                      ): Unit = {
@@ -599,8 +590,6 @@ sealed trait CloudStorage {
     }
   }
 
-  // Retrieve data for one partition and upload the result data to stage.
-  // This function is called on worker node.
   // When spark task fails, this task will be rescheduled by spark until
   // the max attempt number is arrived. So we can leverage the spark retry
   // instead of implementing retry in spark connector. Spark sleeps 3 seconds
@@ -608,274 +597,194 @@ sealed trait CloudStorage {
   // issue, it is necessary to use exponential sleep time
   // (but spark doesn't support it). So, we introduce extra exponential
   // sleep time based on the task's attempt number.
-  protected def uploadPartition(rows: Iterator[Any],
-                                format: SupportedFormat,
-                                schema: StructType,
-                                compress: Boolean,
-                                directory: String,
-                                partitionID: Int,
-                                storageInfo: Option[Map[String, String]],
-                                fileTransferMetadata: Option[SnowflakeFileTransferMetadata]
-                               )
-  : SingleElementIterator = {
-    val fileName = getFileName(partitionID, format, compress)
+  private def onUploadError(th: Throwable, partitionID: Int, fileName: String): Unit = {
+    val stringWriter = new StringWriter
+    th.printStackTrace(new PrintWriter(stringWriter))
+    val errmsg =
+      s"""${th.getClass.toString}, ${th.getMessage},
+         | stacktrace: ${stringWriter.toString}""".stripMargin
 
-    // Either StorageInfo or fileTransferMetadata must be set.
-    checkUploadMetadata(storageInfo, fileTransferMetadata)
+    // Send OOB telemetry message if uploading failure happens
+    val attemptNumber = TaskContext.get().attemptNumber()
+    SnowflakeTelemetry.sendTelemetryOOB(
+      sfURL,
+      this.getClass.getSimpleName,
+      TelemetryConstValues.OPERATION_WRITE,
+      attemptNumber,
+      maxRetryCount,
+      false,
+      proxyInfo.isDefined,
+      None,
+      Some(th))
 
-    try {
-      // Read data and upload to cloud storage
-      doUploadPartition(rows, format, schema, compress, directory, partitionID,
-        storageInfo, fileTransferMetadata)
-    } catch {
-      // Hit exception when uploading the file
-      case th: Throwable => {
-        val stringWriter = new StringWriter
-        th.printStackTrace(new PrintWriter(stringWriter))
-        val errmsg =
-          s"""${th.getClass.toString}, ${th.getMessage},
-             | stacktrace: ${stringWriter.toString}""".stripMargin
-
-        // Send OOB telemetry message if uploading failure happens
-        val attemptNumber = TaskContext.get().attemptNumber()
-        SnowflakeTelemetry.sendTelemetryOOB(
-          sfURL,
-          this.getClass.getSimpleName,
-          TelemetryConstValues.OPERATION_WRITE,
-          attemptNumber,
-          maxRetryCount,
-          false,
-          proxyInfo.isDefined,
-          None,
-          Some(th))
-
-        // Sleep exponential time based on the attempt number.
-        if (useExponentialBackoff) {
-          val sleepTime = retrySleepTimeInMS(attemptNumber + 1)
-          CloudStorageOperations.log.info(
-            s"""${SnowflakeResultSetRDD.WORKER_LOG_PREFIX}: hit upload error:
-               | partition ID:$partitionID $fileName
-               | attemptNumber=$attemptNumber
-               | backoffTime=${Utils.getTimeString(sleepTime)}
-               | error details: [ $errmsg ]
-               |""".stripMargin.filter(_ >= ' ')
-          )
-          Thread.sleep(sleepTime)
-        } else {
-          CloudStorageOperations.log.warn(
-            s"""${SnowflakeResultSetRDD.WORKER_LOG_PREFIX}: hit upload error:
-               | partition ID:$partitionID $fileName
-               | attemptNumber=$attemptNumber
-               | Skip exponential backoff sleep because
-               | ${Parameters.PARAM_USE_EXPONENTIAL_BACKOFF} is 'off'.
-               | Please enable it if necessary, for example, cloud service
-               | throttling issues happen.
-               |""".stripMargin.filter(_ >= ' ')
-          )
-        }
-        // re-throw the exception
-        throw th
-      }
+    // Sleep exponential time based on the attempt number.
+    if (useExponentialBackoff) {
+      val sleepTime = retrySleepTimeInMS(attemptNumber + 1)
+      CloudStorageOperations.log.info(
+        s"""${SnowflakeResultSetRDD.WORKER_LOG_PREFIX}: hit upload error:
+           | partition ID:$partitionID $fileName
+           | attemptNumber=$attemptNumber
+           | backoffTime=${Utils.getTimeString(sleepTime)}
+           | error details: [ $errmsg ]
+           |""".stripMargin.filter(_ >= ' ')
+      )
+      Thread.sleep(sleepTime)
+    } else {
+      CloudStorageOperations.log.warn(
+        s"""${SnowflakeResultSetRDD.WORKER_LOG_PREFIX}: hit upload error:
+           | partition ID:$partitionID $fileName
+           | attemptNumber=$attemptNumber
+           | Skip exponential backoff sleep because
+           | ${Parameters.PARAM_USE_EXPONENTIAL_BACKOFF} is 'off'.
+           | Please enable it if necessary, for example, cloud service
+           | throttling issues happen.
+           |""".stripMargin.filter(_ >= ' ')
+      )
     }
   }
 
-  // Read data and upload to cloud storage
-  private def doUploadPartition(input: Iterator[Any],
-                                format: SupportedFormat,
-                                schema: StructType,
-                                compress: Boolean,
-                                directory: String,
-                                partitionID: Int,
-                                storageInfo: Option[Map[String, String]],
-                                fileTransferMetadata: Option[SnowflakeFileTransferMetadata]
-                               )
-  : SingleElementIterator = {
-    val fileName = getFileName(partitionID, format, compress)
+  /**
+   * The upload of one task's rows as one stage file, fed a row at a time. Each row goes to the
+   * stage stream as it is written; commit finishes the file, and abort, or a failed write or
+   * commit, discards it, so a failed task attempt never leaves a file. Created on an executor.
+   */
+  private[snowflake] final class TaskPartitionUpload(
+      context: StageUploadContext, partitionID: Int) {
 
+    private val fileName = getFileName(partitionID, context.format, context.compress)
+    private val fileTransferMetadata = context.fileTransferMetadatas match {
+      case Nil => None
+      case one :: Nil if !one.isForOneFile => Some(one)
+      case many => Some(many(partitionID))
+    }
+    // Either StorageInfo or fileTransferMetadata must be set.
+    checkUploadMetadata(context.storageInfo, fileTransferMetadata)
+
+    private val startTime = System.currentTimeMillis()
+    private var stream: OutputStream = _
+    private var file: StageFileWriter = _
+    // Set once the file is on the stage, or discarded: nothing is discarded after that
+    private var done = false
+
+    SparkConnectorContext.recordConfig()
     CloudStorageOperations.log.info(
       s"""${SnowflakeResultSetRDD.WORKER_LOG_PREFIX}:
          | Start writing partition ID:$partitionID as $fileName
          | TaskInfo: ${SnowflakeTelemetry.getTaskInfo().toPrettyString}
          |""".stripMargin.filter(_ >= ' '))
 
-    // Read data and upload to cloud storage
-    var rowCount: Long = 0
-    var dataSize: Long = 0
-    var processTimeInfo = ""
-    val startTime = System.currentTimeMillis()
-    // partition can be empty, can't generate empty parquet file,
-    // so skip the empty partition.
-    if (input.nonEmpty) {
-      val uploadStream = if (storageInfo.isDefined) {
-        createUploadStream(
-          fileName,
-          Some(directory),
-          //      compress,
-          if (format == SupportedFormat.PARQUET) false else compress,
-          storageInfo.get)
+    def write(row: Any): Unit = failing {
+      // An empty partition has no file: Parquet can't write an empty file
+      if (stream == null) {
+        stream = context.storageInfo match {
+          case Some(storageInfo) =>
+            createUploadStream(fileName, Some(context.directory),
+              if (context.format == SupportedFormat.PARQUET) false else context.compress,
+              storageInfo)
+          case None => new ByteArrayOutputStream(4 * 1024 * 1024)
+        }
+        file = new StageFileWriter(context.format, context.schema, avroSchema, param, stream)
+      }
+      file.write(row)
+    }
+
+    def commit(): FileUploadResult = failing {
+      var rowCount: Long = 0
+      var dataSize: Long = 0
+      var processTimeInfo = ""
+      if (stream == null) {
+        logger.info(s"Empty partition, skipped file $fileName")
       } else {
-        new ByteArrayOutputStream(4 * 1024 * 1024)
-      }
-      var success = false
-      try {
-        format match {
-          case SupportedFormat.PARQUET =>
-            val avroSchema = new Schema.Parser().parse(this.avroSchema.get)
-            val config = new Configuration()
-            config.setBoolean("parquet.avro.write-old-list-structure", false)
-            val writer = AvroParquetWriter.builder[GenericData.Record](
-                new ParquetUtils.StreamOutputFile(uploadStream)
-              ).withSchema(avroSchema)
-              .withConf(config)
-              .withCompressionCodec(CompressionCodecName.SNAPPY)
-              .build()
-            input.foreach {
-              case row: Row =>
-                writer.write(ParquetUtils.rowToAvroRecord(row, avroSchema, schema, param))
-                rowCount += 1
-            }
-            writer.close()
-          case _ =>
-            val rows = input.asInstanceOf[Iterator[String]]
-            while (rows.hasNext) {
-              val oneRow = rows.next.getBytes("UTF-8")
-              uploadStream.write(oneRow)
-              uploadStream.write('\n')
-              rowCount += 1
-              dataSize += (oneRow.size + 1)
-            }
+        file.finishRows()
+        rowCount = file.rowCount
+        dataSize = file.dataSize
+        val task = TaskContext.get()
+        if (task != null && task.isInterrupted()) {
+          discard("the task was interrupted")
+          throw new TaskKilledException("interrupted before the upload finished")
         }
-        success = true
-      } finally {
-        val isInterrupted = TaskContext.get() != null && TaskContext.get().isInterrupted()
-        if (success && !isInterrupted) {
-          if (storageInfo.isDefined) {
-            uploadStream.close()
-          } else {
-            val data = uploadStream.asInstanceOf[ByteArrayOutputStream].toByteArray
-            dataSize = data.size
-            uploadStream.close()
-            // Set up proxy info if it is configured.
-            val proxyProperties = new Properties()
-            proxyInfo match {
-              case Some(proxyInfoValue) =>
-                proxyInfoValue.setProxyForJDBC(proxyProperties)
-              case None =>
-            }
-
-            val inStream = new ByteArrayInputStream(data)
-            SnowflakeFileTransferAgent.uploadWithoutConnection(
-              SnowflakeFileTransferConfig.Builder.newInstance()
-                .setSnowflakeFileTransferMetadata(fileTransferMetadata.get)
-                .setUploadStream(inStream)
-                .setRequireCompress(false)
-                .setDestFileName(fileName)
-                .setOcspMode(OCSPMode.FAIL_OPEN)
-                .setProxyProperties(proxyProperties)
-                .build())
-            val endTime = System.currentTimeMillis()
-            processTimeInfo =
-              s"""read_and_upload_time:
-                 | ${Utils.getTimeString(endTime - startTime)}
-                 |""".stripMargin.filter(_ >= ' ')
-          }
+        if (context.storageInfo.isDefined) {
+          stream.close()
         } else {
-          CloudStorageOperations.log.warn(
-            s"Discarding partial file $fileName. success=$success, isInterrupted=$isInterrupted"
-          )
-          // Actively abandon any work the upload stream has already done.
-          // Critically, we must NOT call close() here — for an
-          // S3UploadOutputStream that would commit the buffered partial
-          // data via putObject (single-shot path) or completeMultipartUpload
-          // (multipart path), overwriting a sibling task's successful file.
-          // Instead, abort the multipart upload (if one was initiated) so
-          // we don't leak in-progress parts in the bucket.
-          uploadStream match {
-            case s3: S3UploadOutputStream => s3.abort()
-            case _ =>
-              // For the anonymous OutputStream wrappers used by other
-              // storage backends, the data is held only in an in-memory
-              // ByteArrayOutputStream until close(); skipping close() means
-              // the buffer is simply discarded. No cloud-side cleanup
-              // needed.
-          }
+          val data = stream.asInstanceOf[ByteArrayOutputStream].toByteArray
+          dataSize = data.length
+          stream.close()
+          // Set up proxy info if it is configured.
+          val proxyProperties = new Properties()
+          proxyInfo.foreach(_.setProxyForJDBC(proxyProperties))
+          SnowflakeFileTransferAgent.uploadWithoutConnection(
+            SnowflakeFileTransferConfig.Builder.newInstance()
+              .setSnowflakeFileTransferMetadata(fileTransferMetadata.get)
+              .setUploadStream(new ByteArrayInputStream(data))
+              .setRequireCompress(false)
+              .setDestFileName(fileName)
+              .setOcspMode(OCSPMode.FAIL_OPEN)
+              .setProxyProperties(proxyProperties)
+              .build())
+          processTimeInfo =
+            s"""read_and_upload_time:
+               | ${Utils.getTimeString(System.currentTimeMillis() - startTime)}
+               |""".stripMargin.filter(_ >= ' ')
         }
       }
-    } else {
-      logger.info(s"Empty partition, skipped file $fileName")
-    }
+      done = true
 
-    // When attempt number is smaller than 2, throw exception
-    if (TaskContext.get().attemptNumber() < 2) {
-      TestHook.raiseExceptionIfTestFlagEnabled(
-        TestHookFlag.TH_GCS_UPLOAD_RAISE_EXCEPTION,
-        "Negative test to raise error when uploading data for the first two attempts"
-      )
-    }
-
-    val dataSizeStr = if (dataSize == 0) "N/A" else Utils.getSizeString(dataSize)
-    CloudStorageOperations.log.info(
-      s"""${SnowflakeResultSetRDD.WORKER_LOG_PREFIX}:
-         | Finish writing partition ID:$partitionID $fileName
-         | write row count is $rowCount.
-         | Uncompressed data size is $dataSizeStr.
-         | $processTimeInfo
-         |""".stripMargin.filter(_ >= ' '))
-
-    new SingleElementIterator(new FileUploadResult(s"$directory/$fileName", dataSize, rowCount))
-  }
-
-  protected def uploadRDD(data: RDD[Any],
-                          format: SupportedFormat = SupportedFormat.CSV,
-                          schema: StructType,
-                          dir: Option[String],
-                          compress: Boolean = true,
-                          storageInfo: Map[String, String]): List[FileUploadResult] = {
-
-    val directory: String =
-      dir match {
-        case Some(str: String) => str
-        case None => Random.alphanumeric take 10 mkString ""
+      // When attempt number is smaller than 2, throw exception
+      if (TaskContext.get().attemptNumber() < 2) {
+        TestHook.raiseExceptionIfTestFlagEnabled(
+          TestHookFlag.TH_GCS_UPLOAD_RAISE_EXCEPTION,
+          "Negative test to raise error when uploading data for the first two attempts"
+        )
       }
 
-    CloudStorageOperations.log.info(
-      s"""${SnowflakeResultSetRDD.MASTER_LOG_PREFIX}:
-         | Begin to process and upload data for ${data.getNumPartitions}
-         | partitions: directory=$directory ${format.toString} $compress
-         |""".stripMargin.filter(_ >= ' '))
+      val dataSizeStr = if (dataSize == 0) "N/A" else Utils.getSizeString(dataSize)
+      CloudStorageOperations.log.info(
+        s"""${SnowflakeResultSetRDD.WORKER_LOG_PREFIX}:
+           | Finish writing partition ID:$partitionID $fileName
+           | write row count is $rowCount.
+           | Uncompressed data size is $dataSizeStr.
+           | $processTimeInfo
+           |""".stripMargin.filter(_ >= ' '))
 
-    // 1. Avro Schema is not serializable in Spark 3.1.1.
-    // 2. Somehow, the Avro Schema can be created only one time with Schema builder.
-    // Therefore, if we create schema in the mapPartition function, we will get some error.
-    // e.g. cannot process decimal data.
-    // Alternatively, we create schema only one time here, and serialize the Json string to
-    // each partition, and then deserialize the Json string to avro schema in the partition.
-    if (format == SupportedFormat.PARQUET) {
-      this.avroSchema = Some(io.ParquetUtils.convertStructToAvro(schema).toString())
+      new FileUploadResult(s"${context.directory}/$fileName", dataSize, rowCount)
     }
 
-    // Some explain for newbies on spark connector:
-    // Bellow code is executed in distributed by spark FRAMEWORK
-    // 1. The master node executes "data.mapPartitionsWithIndex()"
-    // 2. Code snippet for CASE clause is executed by distributed worker nodes
-    val fileUploadResults = data.mapPartitionsWithIndex {
-      case (index, rows) =>
-        ///////////////////////////////////////////////////////////////////////
-        // Begin code snippet to be executed on worker
-        ///////////////////////////////////////////////////////////////////////
+    /** Discards the file unless commit has put it on the stage. */
+    def abort(): Unit = discard("the task attempt was aborted")
 
-        // Log system configuration if not yet.
-        SparkConnectorContext.recordConfig()
+    private def failing[T](body: => T): T =
+      try body catch {
+        case th: TaskKilledException =>
+          discard("the task was killed")
+          throw th
+        case th: Throwable =>
+          discard(th.toString)
+          onUploadError(th, partitionID, fileName)
+          throw th
+      }
 
-        // Convert and upload the partition with the StorageInfo
-        uploadPartition(rows, format, schema, compress, directory, index, Some(storageInfo), None)
-
-      ///////////////////////////////////////////////////////////////////////
-      // End code snippet to be executed on worker
-      ///////////////////////////////////////////////////////////////////////
+    private def discard(reason: String): Unit = if (!done) {
+      done = true
+      if (stream != null) {
+        CloudStorageOperations.log.warn(s"Discarding partial file $fileName: $reason")
+        // Actively abandon any work the upload stream has already done.
+        // Critically, we must NOT call close() here — for an
+        // S3UploadOutputStream that would commit the buffered partial
+        // data via putObject (single-shot path) or completeMultipartUpload
+        // (multipart path), overwriting a sibling task's successful file.
+        // Instead, abort the multipart upload (if one was initiated) so
+        // we don't leak in-progress parts in the bucket.
+        stream match {
+          case s3: S3UploadOutputStream => s3.abort()
+          case _ =>
+            // For the anonymous OutputStream wrappers used by other
+            // storage backends, the data is held only in an in-memory
+            // ByteArrayOutputStream until close(); skipping close() means
+            // the buffer is simply discarded. No cloud-side cleanup
+            // needed.
+        }
+      }
     }
-
-    fileUploadResults.collect().toList
   }
 
   // Implement retry logic when download fails and finish the file download.
@@ -990,7 +899,40 @@ sealed trait CloudStorage {
   def download(sc: SparkContext,
                format: SupportedFormat = SupportedFormat.CSV,
                compress: Boolean = true,
-               subDir: String = ""): RDD[String]
+               subDir: String = ""): RDD[String] = {
+    val source = downloadSource(format, compress, subDir)
+    new SnowflakeRDD(
+      sc, source.fileNames, format, source.downloadFile, source.expectedPartitionCount)
+  }
+
+  /**
+   * The unloaded files and how to download one of them on an executor.
+   * Must be called on the driver while the connection is open.
+   */
+  def downloadSource(format: SupportedFormat,
+                     compress: Boolean,
+                     subDir: String): StageDownloadSource
+
+  /**
+   * Driver side of a distributed upload: what each task needs to upload one file to the stage.
+   * Must be called on the driver while the connection is open.
+   */
+  private[snowflake] def prepareUpload(partitionCount: Int,
+                                       format: SupportedFormat,
+                                       schema: StructType,
+                                       compress: Boolean,
+                                       dir: String): StageUploadContext = {
+    if (format == SupportedFormat.PARQUET) {
+      this.avroSchema = Some(io.ParquetUtils.convertStructToAvro(schema).toString())
+    }
+    StageUploadContext(format, schema, compress, dir,
+      Some(getStageInfo(isWrite = true)._1), Nil)
+  }
+
+  /** Starts the upload of one task's rows as one stage file. Called on an executor. */
+  private[snowflake] def openTaskPartition(context: StageUploadContext,
+                                           partitionID: Int): TaskPartitionUpload =
+    new TaskPartitionUpload(context, partitionID)
 
   protected def createDownloadStream(
                                       fileName: String,
@@ -1048,15 +990,12 @@ case class InternalAzureStorage(override protected val param: MergedParameters,
     (storageInfo, fileList)
   }
 
-  def download(sc: SparkContext,
-               format: SupportedFormat = SupportedFormat.CSV,
-               compress: Boolean = true,
-               subDir: String = ""): RDD[String] = {
+  override def downloadSource(format: SupportedFormat,
+                              compress: Boolean,
+                              subDir: String): StageDownloadSource = {
     val (stageInfo, fileList) = getStageInfo(isWrite = false)
-    new SnowflakeRDD(
-      sc,
+    StageDownloadSource(
       fileList,
-      format,
       createDownloadStreamWithRetry(
         _,
         compress,
@@ -1346,14 +1285,11 @@ case class ExternalAzureStorage(override protected val param: MergedParameters,
 
   }
 
-  override def download(sc: SparkContext,
-                        format: SupportedFormat,
-                        compress: Boolean,
-                        subDir: String): RDD[String] = {
-    new SnowflakeRDD(
-      sc,
+  override def downloadSource(format: SupportedFormat,
+                              compress: Boolean,
+                              subDir: String): StageDownloadSource = {
+    StageDownloadSource(
       getFileNames(subDir),
-      format,
       createDownloadStreamWithRetry(
         _,
         compress,
@@ -1432,15 +1368,12 @@ case class InternalS3Storage(override protected val param: MergedParameters,
     (storageInfo, fileList)
   }
 
-  override def download(sc: SparkContext,
-                        format: SupportedFormat = SupportedFormat.CSV,
-                        compress: Boolean = true,
-                        subDir: String = ""): RDD[String] = {
+  override def downloadSource(format: SupportedFormat,
+                              compress: Boolean,
+                              subDir: String): StageDownloadSource = {
     val (stageInfo, fileList) = getStageInfo(isWrite = false)
-    new SnowflakeRDD(
-      sc,
+    StageDownloadSource(
       fileList,
-      format,
       createDownloadStreamWithRetry(
         _,
         compress,
@@ -1736,14 +1669,11 @@ case class ExternalS3Storage(override protected val param: MergedParameters,
     if (compress) new GZIPInputStream(inputStream) else inputStream
   }
 
-  override def download(sc: SparkContext,
-                        format: SupportedFormat,
-                        compress: Boolean,
-                        subDir: String): RDD[String] =
-    new SnowflakeRDD(
-      sc,
+  override def downloadSource(format: SupportedFormat,
+                              compress: Boolean,
+                              subDir: String): StageDownloadSource =
+    StageDownloadSource(
       getFileNames(subDir),
-      format,
       createDownloadStreamWithRetry(
         _,
         compress,
@@ -1783,8 +1713,7 @@ case class InternalGcsStorage(override protected val param: MergedParameters,
   // Generate file transfer metadata objects for file upload. On GCS,
   // the file transfer metadata is pre-signed URL and related metadata.
   // This function is called on Master node.
-  private def generateFileTransferMetadatas(data: RDD[Any],
-                                            format: SupportedFormat,
+  private def generateFileTransferMetadatas(format: SupportedFormat,
                                             compress: Boolean,
                                             dir: String,
                                             fileCount: Int)
@@ -1792,7 +1721,7 @@ case class InternalGcsStorage(override protected val param: MergedParameters,
     CloudStorageOperations.log.info(
       s"""${SnowflakeResultSetRDD.MASTER_LOG_PREFIX}:
          | Begin to retrieve pre-signed URL or down-scoped token for
-         | ${data.getNumPartitions} files by calling
+         | ${fileCount} files by calling
          | PUT command.
          |""".stripMargin.filter(_ >= ' '))
 
@@ -1838,99 +1767,34 @@ case class InternalGcsStorage(override protected val param: MergedParameters,
       // to indicate the progress for big data.
       if ((index % printStep) == (printStep - 1)) {
         StorageUtils.logPresignedUrlGenerateProgress(
-          data.getNumPartitions, index + 1, startTime, useDownScopedToken)
+          fileCount, index + 1, startTime, useDownScopedToken)
       }
       index += 1
     }
 
     // Output the total time for retrieving pre-signed URLs
     StorageUtils.logPresignedUrlGenerateProgress(
-      data.getNumPartitions, index, startTime, useDownScopedToken)
+      fileCount, index, startTime, useDownScopedToken)
 
     result.toList
   }
 
-  // The RDD upload on GCS is different to AWS and Azure
-  // so override it separately.
-  override def upload(data: RDD[Any],
-                      format: SupportedFormat = SupportedFormat.CSV,
-                      schema: StructType,
-                      dir: Option[String],
-                      compress: Boolean = true): List[FileUploadResult] = {
-
-    val directory: String =
-      dir match {
-        case Some(str: String) => str
-        case None => Random.alphanumeric take 10 mkString ""
-      }
-
-    val startTime = System.currentTimeMillis()
-    CloudStorageOperations.log.info(
-      s"""${SnowflakeResultSetRDD.MASTER_LOG_PREFIX}:
-         | Begin to process and upload data for ${data.getNumPartitions}
-         | partitions: directory=$directory ${format.toString} $compress
-         |""".stripMargin.filter(_ >= ' '))
-
-    // Generate one pre-signed for each partition.
-    val metadatas = generateFileTransferMetadatas(
-      data, format, compress, directory, data.getNumPartitions)
-
-    // If the partition count is 0, no metadata is created.
-    val oneMetadataPerFile = metadatas.nonEmpty && metadatas.head.isForOneFile
-
-    // 1. Avro Schema is not serializable in Spark 3.1.1.
-    // 2. Somehow, the Avro Schema can be created only one time with Schema builder.
-    // Therefore, if we create schema in the mapPartition function, we will get some error.
-    // e.g. cannot process decimal data.
-    // Alternatively, we create schema only one time here, and serialize the Json string to
-    // each partition, and then deserialize the Json string to avro schema in the partition.
+  override private[snowflake] def prepareUpload(partitionCount: Int,
+                                                format: SupportedFormat,
+                                                schema: StructType,
+                                                compress: Boolean,
+                                                dir: String): StageUploadContext = {
     if (format == SupportedFormat.PARQUET) {
       this.avroSchema = Some(io.ParquetUtils.convertStructToAvro(schema).toString())
     }
-
-    // Some explain for newbies on spark connector:
-    // Bellow code is executed in distributed by spark FRAMEWORK
-    // 1. The master node executes "data.mapPartitionsWithIndex()"
-    // 2. Code snippet for CASE clause is executed by distributed worker nodes
-    val fileUploadResults = data.mapPartitionsWithIndex {
-      case (index, rows) =>
-        ///////////////////////////////////////////////////////////////////////
-        // Begin code snippet to executed on worker
-        ///////////////////////////////////////////////////////////////////////
-
-        // Log system configuration if not yet.
-        SparkConnectorContext.recordConfig()
-
-        // Get file transfer metadata object
-        val metadata = if (oneMetadataPerFile) {
-          metadatas(index)
-        } else {
-          metadatas.head
-        }
-        // Convert and upload the partition with the file transfer metadata
-        uploadPartition(rows, format, schema, compress, directory, index, None, Some(metadata))
-
-      ///////////////////////////////////////////////////////////////////////
-      // End code snippet to executed on worker
-      ///////////////////////////////////////////////////////////////////////
-    }
-
-    val result = fileUploadResults.collect().toList
-
-    val endTime = System.currentTimeMillis()
-    CloudStorageOperations.log.info(
-      s"""${SnowflakeResultSetRDD.MASTER_LOG_PREFIX}:
-         | Finish uploading data for ${data.getNumPartitions} partitions in
-         | ${Utils.getTimeString(endTime - startTime)}.
-         |""".stripMargin.filter(_ >= ' '))
-    result
+    StageUploadContext(format, schema, compress, dir, None,
+      generateFileTransferMetadatas(format, compress, dir, partitionCount))
   }
 
   // GCS doesn't support streaming yet
-  def download(sc: SparkContext,
-               format: SupportedFormat = SupportedFormat.CSV,
-               compress: Boolean = true,
-               subDir: String = ""): RDD[String] = {
+  override def downloadSource(format: SupportedFormat,
+                              compress: Boolean,
+                              subDir: String): StageDownloadSource = {
     throw new SnowflakeConnectorFeatureNotSupportException(
       "Internal error: download() should not be called for GCS")
   }

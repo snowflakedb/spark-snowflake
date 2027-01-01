@@ -1,5 +1,5 @@
 /*
- * Copyright 2015-2018 Snowflake Computing
+ * Copyright 2015-2025 Snowflake Computing
  * Copyright 2015 TouchType Ltd
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,48 +15,33 @@
  * limitations under the License.
  */
 
-package net.snowflake.spark.snowflake
+package net.snowflake.spark.snowflake.v2
 
 import java.sql.{Date, Timestamp}
 import java.util.Base64
+
+import net.snowflake.spark.snowflake.{Conversions, JDBCWrapper, Utils}
 import net.snowflake.spark.snowflake.DefaultJDBCWrapper.{snowflakeStyleSchema, snowflakeStyleString}
 import net.snowflake.spark.snowflake.Parameters.MergedParameters
 import net.snowflake.spark.snowflake.io.SupportedFormat
 import net.snowflake.spark.snowflake.io.SupportedFormat.SupportedFormat
-import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.types._
-import org.apache.spark.sql._
 
 /**
- * Functions to write data to Snowflake.
- *
- * At a high level, writing data back to Snowflake involves the following steps:
- *
- *   - Use an RDD to save DataFrame content as strings, using customized
- *     formatting functions from Conversions
-
- *   - Use JDBC to issue any CREATE TABLE commands, if required.
- *
- *   - If there is data to be written (i.e. not all partitions were empty),
- *     copy all the files sharing the prefix we exported to into Snowflake.
- *
- *     This is done by issuing a COPY command over JDBC that
- *     instructs Snowflake to load the CSV data into the appropriate table.
- *
- *     If the Overwrite SaveMode is being used, then by default the data
- *     will be loaded into a temporary staging table,
- *     which later will atomically replace the original table using SWAP.
+ * How rows are written to Snowflake: the upload format, column mapping against the target
+ * table, and the conversion of each value to the upload format.
  */
-private[snowflake] class SnowflakeWriter(jdbcWrapper: JDBCWrapper) {
+private[snowflake] object SnowflakeWriteFormat {
 
-  def save(sqlContext: SQLContext,
-           data: DataFrame,
-           saveMode: SaveMode,
-           params: MergedParameters): Unit = {
+  /** Chooses the upload format and resolves column mapping against the target table. */
+  def prepareWrite(
+      dataSchema: StructType,
+      params: MergedParameters,
+      jdbcWrapper: JDBCWrapper): SupportedFormat = {
     val format: SupportedFormat = {
       if (params.useParquetInWrite()) {
         SupportedFormat.PARQUET
-      } else if (Utils.containVariant(data.schema)){
+      } else if (Utils.containVariant(dataSchema)){
         if (params.useJsonInWrite()) SupportedFormat.JSON else SupportedFormat.PARQUET
       }
       else {
@@ -72,7 +57,7 @@ private[snowflake] class SnowflakeWriter(jdbcWrapper: JDBCWrapper) {
             jdbcWrapper.resolveTable(conn, params.table.get.name, params)
           )
         )
-        params.setColumnMap(Option(data.schema), toSchema)
+        params.setColumnMap(Option(dataSchema), toSchema)
       } finally conn.close()
     } else if (params.columnMap.isDefined && format == SupportedFormat.PARQUET){
       val conn = jdbcWrapper.getConnector(params)
@@ -104,10 +89,7 @@ private[snowflake] class SnowflakeWriter(jdbcWrapper: JDBCWrapper) {
       } finally conn.close()
     }
 
-
-    val output: DataFrame = removeUselessColumns(data, params)
-    val (strRDD, schema) = dataFrameToRDD(sqlContext, output, params, format)
-    io.writeRDD(sqlContext, params, strRDD, schema, saveMode, format)
+    format
   }
 
   /**
@@ -174,48 +156,7 @@ private[snowflake] class SnowflakeWriter(jdbcWrapper: JDBCWrapper) {
     }
   }
 
-
-
-  def dataFrameToRDD(sqlContext: SQLContext,
-                     data: DataFrame,
-                     params: MergedParameters,
-                     format: SupportedFormat): (RDD[Any], StructType) = {
-    val spark = sqlContext.sparkSession
-    import spark.implicits._ // for toJson conversion
-
-    format match {
-      case SupportedFormat.PARQUET =>
-        val snowflakeStyleSchema = mapColumn(data.schema, params, snowflakeStyle = true)
-        (data.rdd.asInstanceOf[RDD[Any]], snowflakeStyleSchema)
-      case SupportedFormat.CSV =>
-        val conversionFunction = genConversionFunctions(data.schema, params)
-        (data.rdd.map(row => {
-          row.toSeq
-            .zip(conversionFunction)
-            .map {
-              case (element, func) => func(element)
-            }
-            .mkString("|")
-        }), data.schema)
-      case SupportedFormat.JSON =>
-        // convert binary (Array of Byte) to encoded base64 String before COPY
-        val newSchema: StructType = prepareSchemaForJson(data.schema)
-        val conversionsFunction = genConversionFunctionsForJson(data.schema, params)
-        val newData: RDD[Row] = data.rdd.map(row => {
-          Row.fromSeq(
-            row.toSeq
-              .zip(conversionsFunction)
-              .map {
-                case (element, func) => func(element)
-              }
-          )
-        })
-        (spark.createDataFrame(newData, newSchema)
-          .toJSON.map(_.toString).rdd.asInstanceOf[RDD[Any]], data.schema)
-    }
-  }
-
-  private def prepareSchemaForJson(schema: StructType): StructType =
+  def prepareSchemaForJson(schema: StructType): StructType =
     StructType.apply(schema.map{
       // Binary types will be converted to String type before COPY
       case field: StructField if field.dataType == BinaryType =>
@@ -223,9 +164,8 @@ private[snowflake] class SnowflakeWriter(jdbcWrapper: JDBCWrapper) {
       case other => other
     })
 
-
-  private def genConversionFunctionsForJson(schema: StructType,
-                                            params: MergedParameters): Array[Any => Any] =
+  def genConversionFunctionsForJson(schema: StructType,
+                                    params: MergedParameters): Array[Any => Any] =
     schema.fields.map(field =>
       field.dataType match {
         case StringType =>
@@ -243,30 +183,17 @@ private[snowflake] class SnowflakeWriter(jdbcWrapper: JDBCWrapper) {
       }
     )
 
-  /**
-   * If column mapping is enable, remove all useless columns from the input DataFrame
-   */
-  private def removeUselessColumns(dataFrame: DataFrame,
-                                   params: MergedParameters): DataFrame =
-    params.columnMap match {
-      case Some(map) =>
-        // Enclose column name with backtick(`) if dot(.) exists in column name
-        val names = map.keys.toSeq.map(name =>
-          if (name.contains(".")) {
-            s"`$name`"
-          } else {
-            name
-          })
-        try {
-          dataFrame.select(names.head, names.tail: _*)
-        } catch {
-          case e: AnalysisException =>
-            throw new IllegalArgumentException(
-              "Incorrect column name when column mapping: " + e.toString
-            )
-        }
-      case _ => dataFrame
-    }
+  /** The input columns to keep with column mapping, in column map order. */
+  def columnMapIndices(schema: StructType, params: MergedParameters): Option[Array[Int]] =
+    params.columnMap.map(_.keys.toArray.map { name =>
+      val exact = schema.fieldNames.indexOf(name)
+      val index = if (exact >= 0) exact else schema.fieldNames.indexWhere(_.equalsIgnoreCase(name))
+      if (index < 0) {
+        throw new IllegalArgumentException(
+          s"Incorrect column name when column mapping: $name is not in ${schema.simpleString}")
+      }
+      index
+    })
 
   // Prepare a set of conversion functions, based on the schema
   def genConversionFunctions(schema: StructType, params: MergedParameters): Array[Any => Any] =
@@ -308,5 +235,3 @@ private[snowflake] class SnowflakeWriter(jdbcWrapper: JDBCWrapper) {
       }
     }
 }
-
-object DefaultSnowflakeWriter extends SnowflakeWriter(DefaultJDBCWrapper)

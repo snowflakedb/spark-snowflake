@@ -7,7 +7,6 @@ import net.snowflake.spark.snowflake.Parameters.MergedParameters
 import net.snowflake.spark.snowflake._
 import net.snowflake.spark.snowflake.io.SupportedFormat.SupportedFormat
 import net.snowflake.spark.snowflake.DefaultJDBCWrapper.DataBaseOperations
-import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.SQLContext
 import org.slf4j.{Logger, LoggerFactory}
 import scala.language.postfixOps
@@ -18,10 +17,11 @@ private[snowflake] object StageReader {
   private val mapper: ObjectMapper = new ObjectMapper()
   private val logger: Logger = LoggerFactory.getLogger(this.getClass)
 
-  def readFromStage(sqlContext: SQLContext,
+  /** Runs COPY INTO a temp stage location and returns the unloaded files. */
+  def unloadToStage(sqlContext: SQLContext,
                     params: MergedParameters,
                     statement: SnowflakeSQLStatement,
-                    format: SupportedFormat): RDD[String] = {
+                    format: SupportedFormat): StageDownloadSource = {
     val conn = DefaultJDBCWrapper.getConnector(params)
     val (storage, stage) =
       CloudStorageOperations.createStorageClient(
@@ -114,14 +114,13 @@ private[snowflake] object StageReader {
 
     SnowflakeTelemetry.send(conn.getTelemetry)
 
-    val resultRDD = storage.download(
-      sqlContext.sparkContext, format, compress, prefix)
+    val source = storage.downloadSource(format, compress, prefix)
 
     // The connection can't be closed before download because the spark driver
     // needs the connection to acquire the credential for distributed download.
     conn.close()
 
-    resultRDD
+    source
   }
 
   private def buildUnloadStatement(

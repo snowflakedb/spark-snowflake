@@ -6,8 +6,7 @@ import org.apache.spark.sql.execution.datasources.jdbc.{JDBCRelation, JdbcRelati
 object SnowflakeSparkUtils {
 
   private def getClassName(obj: Any): String = {
-    val shortClassNames = Seq("net.snowflake.spark.snowflake.SnowflakeRelation",
-      "net.snowflake.spark.snowflake.DefaultSource",
+    val shortClassNames = Seq("net.snowflake.spark.snowflake.DefaultSource",
       "org.apache.spark.sql.execution.datasources.jdbc.JdbcRelationProvider",
       "org.apache.spark.sql.execution.datasources.jdbc.JDBCRelation")
     val className = obj.getClass.getName

@@ -17,8 +17,8 @@
 package net.snowflake.spark.snowflake
 
 
-import net.snowflake.spark.snowflake.test.{TestHook, TestHookFlag}
-import net.snowflake.spark.snowflake._
+import net.snowflake.spark.snowflake.test.TestHook
+import net.snowflake.spark.snowflake.v2.SnowflakeSourceRelation
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql._
 import org.apache.spark.sql.snowflake.IntegrationSqlContext
@@ -27,7 +27,6 @@ import org.apache.spark.sql.types._
 
 import scala.util.Random
 
-// scalastyle:off println
 class SnowflakeRelationSuite extends IntegrationSuiteBase {
   private val test_table_write: String = s"test_table_write_$randomSuffix"
   private val internal_stage_name = s"test_stage_$randomSuffix"
@@ -74,7 +73,7 @@ class SnowflakeRelationSuite extends IntegrationSuiteBase {
     }
   }
 
-  test("test SnowflakeRelation.'lazy schema'") {
+  test("test SnowflakeSourceRelation.'lazy schema'") {
     val sfOptions: Map[String, String] =
       replaceOption(
         connectorOptionsNoTable,
@@ -85,7 +84,7 @@ class SnowflakeRelationSuite extends IntegrationSuiteBase {
     val param = Parameters.mergeParameters(sfOptions)
     val sqlContext = IntegrationSqlContext(sc)
     val jdbcWrapper = new JDBCWrapper()
-    val snowflakeRelation = new SnowflakeRelation(jdbcWrapper, param, None)(sqlContext)
+    val snowflakeRelation = new SnowflakeSourceRelation(jdbcWrapper, param, None)(sqlContext)
     // Test lazy schema
     val schema = snowflakeRelation.schema
     assert(schema.size == 2)
@@ -135,14 +134,14 @@ class SnowflakeRelationSuite extends IntegrationSuiteBase {
     rs.getLong(1)
   }
 
-  test("test SnowflakeRelation.insert()") {
+  test("test SnowflakeSourceRelation.insert()") {
     val sfOptionsNoTable: Map[String, String] =
       replaceOption(connectorOptionsNoTable, "dbtable", test_table_write)
 
     val param = Parameters.mergeParameters(sfOptionsNoTable)
     val sqlContext = IntegrationSqlContext(sc)
     val jdbcWrapper = new JDBCWrapper()
-    val snowflakeRelation = new SnowflakeRelation(jdbcWrapper, param, None)(sqlContext)
+    val snowflakeRelation = new SnowflakeSourceRelation(jdbcWrapper, param, None)(sqlContext)
     val (df, _, rowCount) = createTestDataFrame()
 
     // First insert() with overwrite mode
@@ -158,33 +157,18 @@ class SnowflakeRelationSuite extends IntegrationSuiteBase {
     assert(getRowCount(test_table_write) == rowCount * 2)
   }
 
-  test("test SnowflakeRelation.buildScanFromSQL() with Schema = None") {
+  test("test SnowflakeSourceRelation.buildScan() with requiredColumns = Empty") {
     val sfOptionsNoTable: Map[String, String] =
       replaceOption(connectorOptionsNoTable, "dbtable", test_table_large_result)
 
     val param = Parameters.mergeParameters(sfOptionsNoTable)
     val sqlContext = IntegrationSqlContext(sc)
     val jdbcWrapper = new JDBCWrapper()
-    val snowflakeRelation = new SnowflakeRelation(jdbcWrapper, param, None)(sqlContext)
-    val snowflakeSQLStatement = new SnowflakeSQLStatement() +
-      s"(select * from $test_table_large_result)"
-    val resultRDD = snowflakeRelation.buildScanFromSQL(snowflakeSQLStatement, None)
-    println(resultRDD.id)
-  }
-
-  test("test SnowflakeRelation.buildScan() with requiredColumns = Empty") {
-    val sfOptionsNoTable: Map[String, String] =
-      replaceOption(connectorOptionsNoTable, "dbtable", test_table_large_result)
-
-    val param = Parameters.mergeParameters(sfOptionsNoTable)
-    val sqlContext = IntegrationSqlContext(sc)
-    val jdbcWrapper = new JDBCWrapper()
-    val snowflakeRelation = new SnowflakeRelation(jdbcWrapper, param, None)(sqlContext)
+    val snowflakeRelation = new SnowflakeSourceRelation(jdbcWrapper, param, None)(sqlContext)
     val filters: Array[Filter] = Array(GreaterThan("INT_C", 10), LessThan("INT_C", 20))
     val requiredColumns: Array[String] = Array.empty
     val resultRDD = snowflakeRelation.buildScan(requiredColumns, filters)
-    println(resultRDD.count() == (20 - 10 - 1))
+    assert(resultRDD.count() == 20 - 10 - 1)
   }
 
 }
-// scalastyle:on println

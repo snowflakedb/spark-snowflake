@@ -58,7 +58,7 @@ class MockSF(params: Map[String, String],
       // Prepare mockResult depending on the query
       val mockResult = mock(classOf[ResultSet], RETURNS_SMART_NULLS)
       if (query.startsWith("COPY INTO ")) {
-        // It's a SF->S3 query, SnowflakeRelation checks the schema
+        // It's a SF->S3 query, the scan checks the schema
         when(mockResult.getMetaData).thenReturn({
           val md = new RowSetMetaDataImpl
           md.setColumnCount(3)

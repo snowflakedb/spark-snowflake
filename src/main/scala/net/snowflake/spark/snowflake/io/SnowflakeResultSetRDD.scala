@@ -16,13 +16,12 @@ import net.snowflake.spark.snowflake.{
   SparkVariantSupport,
   TelemetryConstValues
 }
-import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
-import org.apache.spark.{Partition, SparkContext, TaskContext}
+import org.apache.spark.TaskContext
 import org.slf4j.LoggerFactory
 
 import scala.reflect.ClassTag
@@ -31,36 +30,6 @@ object SnowflakeResultSetRDD {
   private[snowflake] val logger = LoggerFactory.getLogger(getClass)
   private[snowflake] val MASTER_LOG_PREFIX = "Spark Connector Master"
   private[snowflake] val WORKER_LOG_PREFIX = "Spark Connector Worker"
-}
-
-class SnowflakeResultSetRDD[T: ClassTag](
-  schema: StructType,
-  sc: SparkContext,
-  resultSets: Array[SnowflakeResultSetSerializable],
-  proxyInfo: Option[ProxyInfo],
-  queryID: String,
-  sfFullURL: String
-) extends RDD[T](sc, Nil) {
-
-  override def compute(split: Partition, context: TaskContext): Iterator[T] = {
-    // Log system configuration on executor
-    SparkConnectorContext.recordConfig()
-
-    ResultIterator[T](
-      schema,
-      split.asInstanceOf[SnowflakeResultSetPartition].resultSet,
-      split.asInstanceOf[SnowflakeResultSetPartition].index,
-      proxyInfo,
-      queryID,
-      sfFullURL
-    )
-  }
-
-  override protected def getPartitions: Array[Partition] =
-    resultSets.zipWithIndex.map {
-      case (resultSet, index) =>
-        SnowflakeResultSetPartition(resultSet, index)
-    }
 }
 
 case class ResultIterator[T: ClassTag](
@@ -282,8 +251,3 @@ case class ResultIterator[T: ClassTag](
     }
   }
 }
-
-private case class SnowflakeResultSetPartition(
-  resultSet: SnowflakeResultSetSerializable,
-  index: Int
-) extends Partition {}

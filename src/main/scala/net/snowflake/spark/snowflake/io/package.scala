@@ -17,7 +17,6 @@ package net.snowflake.spark.snowflake
 
 import net.snowflake.spark.snowflake.Parameters.MergedParameters
 import net.snowflake.spark.snowflake.io.SupportedFormat.SupportedFormat
-import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.{SQLContext, SaveMode}
 import org.slf4j.{Logger, LoggerFactory}
@@ -30,23 +29,18 @@ package object io {
   private[io] val logger: Logger = LoggerFactory.getLogger(this.getClass)
 
   /**
-    * Read a String RDD from Snowflake through given source
+    * Load files that tasks uploaded to the temp stage into the target table
     */
-  def readRDD(sqlContext: SQLContext,
-              params: MergedParameters,
-              statement: SnowflakeSQLStatement,
-              format: SupportedFormat = SupportedFormat.CSV): RDD[String] =
-    StageReader.readFromStage(sqlContext, params, statement, format)
-
-  /**
-    * Write a String RDD to Snowflake through given source
-    */
-  def writeRDD(sqlContext: SQLContext,
-               params: MergedParameters,
-               rdd: RDD[Any],
-               schema: StructType,
-               saveMode: SaveMode,
-               format: SupportedFormat = SupportedFormat.CSV): Unit =
-    StageWriter.writeToStage(sqlContext, rdd, schema, saveMode, params, format)
+  def loadUploadedFiles(sqlContext: SQLContext,
+                        conn: ServerConnection,
+                        schema: StructType,
+                        saveMode: SaveMode,
+                        params: MergedParameters,
+                        stage: String,
+                        format: SupportedFormat,
+                        fileUploadResults: List[FileUploadResult],
+                        startTime: Long): Unit =
+    StageWriter.loadUploadedFiles(sqlContext, conn, schema, saveMode, params, stage, format,
+      fileUploadResults, startTime)
 
 }

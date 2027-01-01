@@ -14,33 +14,30 @@ class SnowflakeRDD(sc: SparkContext,
                    expectedPartitionCount: Int)
     extends RDD[String](sc, Nil) {
 
-  @transient private val MIN_FILES_PER_PARTITION = 2
-  @transient private val MAX_FILES_PER_PARTITION = 10
-
   override def compute(split: Partition,
                        context: TaskContext): Iterator[String] = {
-    // Log system configuration on executor
-    SparkConnectorContext.recordConfig()
-
     val snowflakePartition = split.asInstanceOf[SnowflakePartition]
-
-    val stringIterator = new SFRecordReader(format, snowflakePartition.index)
-    stringIterator.setDownloadFunction(downloadFile)
-
-    snowflakePartition.fileNames.foreach(name => {
-      stringIterator.addFileName(name)
-    })
-
-    logger.info(
-      s"""${SnowflakeResultSetRDD.WORKER_LOG_PREFIX}: Start reading
-         | partition ID:${snowflakePartition.index}
-         | totalFileCount=${snowflakePartition.fileNames.size}
-         |""".stripMargin.filter(_ >= ' '))
-
-    stringIterator
+    SnowflakeRDD.readFiles(
+      format, snowflakePartition.index, snowflakePartition.fileNames, downloadFile)
   }
 
-  override protected def getPartitions: Array[Partition] = {
+  override protected def getPartitions: Array[Partition] =
+    SnowflakeRDD.groupFiles(fileNames, expectedPartitionCount)
+      .zipWithIndex
+      .map {
+        case (names, index) => SnowflakePartition(names, id, index)
+      }
+      .toArray
+
+}
+
+private[snowflake] object SnowflakeRDD {
+
+  private val MIN_FILES_PER_PARTITION = 2
+  private val MAX_FILES_PER_PARTITION = 10
+
+  /** Groups unloaded files into partitions; an empty result still gets one empty partition. */
+  def groupFiles(fileNames: List[String], expectedPartitionCount: Int): Seq[List[String]] = {
     var fileCountPerPartition =
       Math.max(
         MIN_FILES_PER_PARTITION,
@@ -55,20 +52,33 @@ class SnowflakeRDD(sc: SparkContext,
          | expectedPartitionCount=$expectedPartitionCount
          |""".stripMargin.filter(_ >= ' '))
 
-    if (fileNames.nonEmpty) {
-      fileNames
-        .grouped(fileCountPerPartition)
-        .zipWithIndex
-        .map {
-          case (names, index) => SnowflakePartition(names, id, index)
-        }
-        .toArray
-    } else {
-      // If the result set is empty, put one empty partition to the array.
-      Seq[SnowflakePartition]{SnowflakePartition(fileNames, 0, 0)}.toArray
-    }
+    if (fileNames.nonEmpty) fileNames.grouped(fileCountPerPartition).toSeq
+    else Seq(fileNames)
   }
 
+  /** Reads the records of the given unloaded files. Called on an executor. */
+  def readFiles(format: SupportedFormat,
+                partitionIndex: Int,
+                fileNames: List[String],
+                downloadFile: String => InputStream): Iterator[String] = {
+    // Log system configuration on executor
+    SparkConnectorContext.recordConfig()
+
+    val stringIterator = new SFRecordReader(format, partitionIndex)
+    stringIterator.setDownloadFunction(downloadFile)
+
+    fileNames.foreach(name => {
+      stringIterator.addFileName(name)
+    })
+
+    logger.info(
+      s"""${SnowflakeResultSetRDD.WORKER_LOG_PREFIX}: Start reading
+         | partition ID:$partitionIndex
+         | totalFileCount=${fileNames.size}
+         |""".stripMargin.filter(_ >= ' '))
+
+    stringIterator
+  }
 }
 
 private case class SnowflakePartition(fileNames: List[String],
